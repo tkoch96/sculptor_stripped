@@ -18,7 +18,7 @@ except ImportError:
 
 from deployment_setup import *
 
-class Sparse_Advertisement_Wrapper(Optimal_Adv_Wrapper):
+class Sculptor_Advertisement_Wrapper(Optimal_Adv_Wrapper):
 	def __init__(self, *args, init={'type':'using_objective'}, explore='entropy',
 			using_resilience_benefit=True, **kwargs):
 		super().__init__(*args, **kwargs)
@@ -292,10 +292,10 @@ class Sparse_Advertisement_Wrapper(Optimal_Adv_Wrapper):
 		return self.lambduh * norm_penalty - (benefit)
 
 
-class Sparse_Advertisement_Solver(Sparse_Advertisement_Wrapper):
+class Sculptor_Advertisement_Solver(Sculptor_Advertisement_Wrapper):
 	def __init__(self, *args, **kwargs):
 		super().__init__(*args, **kwargs)
-		self.solution_type = 'sparse'
+		self.solution_type = 'sculptor'
 		self.beta = .3 # gradient momentum
 		self.sigmoid_k = 5.0 # heavisside gradient parameter
 
@@ -1575,7 +1575,7 @@ def main():
 		lambduh = .0001
 		gamma = 2.0
 		n_prefixes = deployment_to_prefixes(deployment)
-		sas = Sparse_Advertisement_Solver(deployment, verbose=True,
+		sas = Sculptor_Advertisement_Solver(deployment, verbose=True,
 				lambduh=lambduh,explore=DEFAULT_EXPLORE, 
 				using_resilience_benefit=True, gamma=gamma, n_prefixes=n_prefixes)
 		wm = Worker_Manager(sas.get_init_kwa(), deployment)
