@@ -7,7 +7,7 @@ def NO_PATH_INGRESS(sas):
 	return sas.n_popps
 
 def get_paths_by_ug(sas, routed_through_ingress):
-	## sas is Sparse_Advertisement_Solver (i.e., deployment) object
+	## sas is Sculptor_Advertisement_Solver (i.e., deployment) object
 	## routed_through_ingress is one possible realization of routes. it is a dictionary maping prefixes -> user -> ingress
 	## returns available paths which is a list of all (users, ingresses)
 	## returns paths_by_ug which is a dictionary mapping ug -> [list of ingresses]

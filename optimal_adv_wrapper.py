@@ -115,10 +115,10 @@ class Optimal_Adv_Wrapper:
 
 	# def load_solution_realworld_measure_wrapper(self, solution_type, deployment):
 	# 	solution_type_to_need_load = { ### solution type -> information that needs loading
-	# 		'sparse': 'sparse',
+	# 		'sculptor': 'sculptor',
 	# 		'painter': 'painter',
-	# 		'anycast': 'sparse',
-	# 		'one_per_pop': 'sparse',
+	# 		'anycast': 'sculptor',
+	# 		'one_per_pop': 'sculptor',
 	# 		'one_per_peering': 'None',
 	# 	}
 	# 	if self.solution_type != solution_type_to_need_load[solution_type]:
@@ -129,10 +129,10 @@ class Optimal_Adv_Wrapper:
 
 	def load_solution_realworld_measure_wrapper(self, solution_type, **kwargs):
 		solution_type_to_need_load = { ### solution type -> information that needs loading
-			'sparse': 'sparse',
+			'sculptor': 'sculptor',
 			'painter': 'painter',
-			'anycast': 'sparse',
-			'one_per_pop': 'sparse',
+			'anycast': 'sculptor',
+			'one_per_pop': 'sculptor',
 			'one_per_peering': 'None',
 		}
 		if self.solution_type != solution_type_to_need_load[solution_type]:
@@ -597,10 +597,10 @@ class Optimal_Adv_Wrapper:
 	def output_specific_deployment(self, solution_type, **kwargs):
 		
 		solution_type_to_need_load = { ### solution type -> information that needs loading
-			'sparse': 'sparse',
+			'sculptor': 'sculptor',
 			'painter': 'painter',
-			'anycast': 'sparse',
-			'one_per_pop': 'sparse',
+			'anycast': 'sculptor',
+			'one_per_pop': 'sculptor',
 			'one_per_peering': 'None',
 		}
 
@@ -1194,11 +1194,11 @@ class Optimal_Adv_Wrapper:
 
 		## Useful to bootstrap from past runs, but could lead to false understandings of convergence time
 		if self.dpsize == 'actual_first_prototype':
-			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712340117-actual_first_prototype-sparse']])
+			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712340117-actual_first_prototype-sculptor']])
 		elif self.dpsize == 'actual_second_prototype':
-			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712535530-actual_second_prototype-sparse']])
+			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712535530-actual_second_prototype-sculptor']])
 		elif self.dpsize == 'actual_third_prototype':
-			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712535530-actual_second_prototype-sparse','1713752460-actual_second_prototype-sparse']])
+			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712535530-actual_second_prototype-sculptor','1713752460-actual_second_prototype-sculptor']])
 			
 		base_save_run_dirs = list([os.path.join(RUN_DIR, prd) for prd in info_prds])
 
@@ -1540,7 +1540,7 @@ class Optimal_Adv_Wrapper:
 		if kwargs.get('save_run_dir', None) is None:
 			## initialize save dir
 			t_start = int(time.time())
-			self.save_run_dir = os.path.join(RUN_DIR, '{}-{}-sparse'.format(t_start, self.dpsize))
+			self.save_run_dir = os.path.join(RUN_DIR, '{}-{}-sculptor'.format(t_start, self.dpsize))
 			if not os.path.exists(self.save_run_dir):
 				call("mkdir {}".format(self.save_run_dir), shell=True)
 			if not self.simulated:

@@ -4,12 +4,17 @@ This codebase is a minimal, anonymized implementation of SCULPTOR and other basi
 
 ## Key commands
 
-To conduct a basic demo of SCULPTOR, run 'python sparse_advertisements_v3.py small'. 
+To conduct a basic demo of SCULPTOR, run 'python sculptor_advertisements_v3.py small'. Other sizes are medium and large.
 
 Most of the scripts must be run on a specific port. The port is the port that the leader script communicates on to direct the worker scripts. Calling two different evaluations at the same time on the same port will confuse the workers and likely ruin all the simulations. Hence, it's very important that, if you're running many evaluations at once, you use *different* ports. The default port is set in constants.py
 
-Only the emulated (non-advertising) parts of SCULPTOR are in this directory, as conducting experiments on the Internet requires registering an experiment. with the PEERING testbed.
+Only the emulated (non-advertising) parts of SCULPTOR are in this directory, as conducting experiments on the Internet requires registering an experiment with the PEERING testbed.
 
+## Stripped?
+
+This is a stripped-down version of SCULPTOR and other basic approaches. Not here is any code used to generate plots for the paper (under submission), nor is any code to work with real measurements. This version uses completely emulated measurements, (which are not used in the paper). Using actual measurement data would require sharing data, which is outside the scope of a submission.
+
+That being said, the core SCULPTOR algorithm is completely specified and would remain essentially unchanged between this and a final version of the paper.
 
 ## Setup
 These instructions are a WIP
@@ -22,7 +27,7 @@ These instructions are a WIP
 
 
 ### Algorithms
-Contain the implementations of each of the key algorithms we're comparing. "sparse_advertisements_v3.py" contains SCULPTOR, "painter.py" contains unicast and PAINTER, and "anyopt.py" contains AnyOpt.
+Contain the implementations of each of the key algorithms we're comparing. "sculptor_advertisements_v3.py" contains SCULPTOR, "painter.py" contains unicast and PAINTER, and "anyopt.py" contains AnyOpt.
 
 Also here is:
 
@@ -53,7 +58,7 @@ This is what most of the scripts here fall under, and each has their own purpose
 Adding a new objective function consists of (a) defining the name of the objective function and (b) implementing that objective function in *solve_lp_assignment.py*. 
 
 Let's say our new objective function is "cool_objective". To implement this objective function, we add a function called *solve_cool_objective* that takes 3 arguments:
-1. an instance of sparse_advertisements_v3:Sparse_Advertisement_Solver (sas). sas provides us the properties of the deployment such as the user groups and their traffic volumes. 
+1. an instance of sculptor_advertisements_v3:Sculptor_Advertisement_Solver (sas). sas provides us the properties of the deployment such as the user groups and their traffic volumes. 
 2. routed_through_ingress which is a dictionary mapping prefixes -> user indices -> path. The interpretation of this object is that it is one possible realization of how all the users route to the different prefixes. For the most part, this object should be passed to solve_lp_assignment:get_paths_by_ug which returns a list of all <UG, popp> pairs and a dictionary mapping users to all their available paths.
 3. objective function name string
 

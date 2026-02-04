@@ -73,7 +73,7 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 				except KeyError:
 					self.popp_to_ug[popp] = [ug]
 
-	def painter_advs_to_sparse_advs(self, advs, **kwargs):
+	def painter_advs_to_sculptor_advs(self, advs, **kwargs):
 		painter_budget = self.n_prefixes - 1
 		painter_adv = np.zeros((self.n_popp, painter_budget + 1))
 		painter_adv[:,0] = 1
@@ -99,7 +99,7 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 
 	def one_per_pop(self, **kwargs):
 		### Doesn't use actual hybridcast performance
-		self.solution_type = 'sparse'
+		self.solution_type = 'sculptor'
 		if not self.simulated:
 			self.get_realworld_measure_wrapper()
 		all_advs = []
@@ -136,7 +136,7 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 			for pfx, popps in advs_by_pfxi.items():
 				ret_advs_obj[prefix_i + 1][pfx] = copy.copy(popps)
 
-		self.optimization_advertisement = self.painter_advs_to_sparse_advs(ret_advs_obj)
+		self.optimization_advertisement = self.painter_advs_to_sculptor_advs(ret_advs_obj)
 		self.optimization_advertisement_representation = {}
 		for poppi,prefi in zip(*np.where(threshold_a(self.optimization_advertisement))):
 			self.optimization_advertisement_representation[self.popps[poppi], prefi] = None
@@ -151,9 +151,9 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 			self.get_realworld_measure_wrapper()
 		advs = self.painter_single(**kwargs)
 		self.advs = advs
-		self.optimization_advertisement = self.painter_advs_to_sparse_advs(advs)
+		self.optimization_advertisement = self.painter_advs_to_sculptor_advs(advs)
 
-		self.last_advertisement = self.painter_advs_to_sparse_advs(advs)
+		self.last_advertisement = self.painter_advs_to_sculptor_advs(advs)
 
 		save_verb = copy.copy(self.verbose)
 		self.verbose = False
@@ -177,7 +177,7 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 			## recalc painter decision with new information
 			advs = self.painter_single(**kwargs)
 			self.last_advertisement = copy.deepcopy(self.optimization_advertisement)
-			self.optimization_advertisement = self.painter_advs_to_sparse_advs(advs)
+			self.optimization_advertisement = self.painter_advs_to_sculptor_advs(advs)
 			self.optimization_advertisement_representation = {}
 			for poppi,prefi in zip(*np.where(threshold_a(self.optimization_advertisement))):
 				self.optimization_advertisement_representation[self.popps[poppi], prefi] = None
