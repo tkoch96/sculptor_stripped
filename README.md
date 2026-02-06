@@ -24,7 +24,7 @@ These instructions are a WIP
 2. Replace the deployment_setup emulations with actual measurements from your deployment/setting.
 3. Get a gurobi license and configure it on your machine. A simple way of configuring the license is to place it in the home directory. We use a WSL student license: https://www.gurobi.com/academia/academic-program-and-licenses/
 4. Create empty directories called cache, data, logs, and runs.
-5. In *worker_comms.py*, add your python path to 'paths'.
+5. In *worker_comms.py*, add your python path to 'paths'. You can run 'which python' to get your python path.
 
 ### Algorithms
 Contain the implementations of each of the key algorithms we're comparing. "sculptor_advertisements_v3.py" contains SCULPTOR, "painter.py" contains unicast and PAINTER, and "anyopt.py" contains AnyOpt.
