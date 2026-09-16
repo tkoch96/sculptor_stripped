@@ -1,92 +1,115 @@
-# SCULPTOR Code
+# SCULPTOR: proof-of-concept code
 
-This codebase is a minimal, anonymized implementation of SCULPTOR and other basic ingress traffic engineering approaches.
+This is a stripped-down, anonymized implementation of SCULPTOR, a
+gradient-descent optimizer for BGP advertisement configurations, together
+with the baselines it is compared against in the paper (PAINTER, AnyOpt,
+unicast, anycast, and the one-prefix-per-peering optimal reference). It
+reproduces the structure of the paper's main results table on **emulated**
+deployments: synthetic sites, peerings, user groups, latencies, link
+capacities, and routing preferences (each user group ranks the ingresses
+it can reach by a uniformly random permutation).
 
-## Key commands
-
-To conduct a basic demo of SCULPTOR, run 'python sculptor_advertisements_v3.py small'. Other sizes are medium and large.
-
-Most of the scripts must be run on a specific port. The port is the port that the leader script communicates on to direct the worker scripts. Calling two different evaluations at the same time on the same port will confuse the workers and likely ruin all the simulations. Hence, it's very important that, if you're running many evaluations at once, you use *different* ports. The default port is set in constants.py
-
-Only the emulated (non-advertising) parts of SCULPTOR are in this directory, as conducting experiments on the Internet requires registering an experiment with the PEERING testbed.
-
-## Stripped?
-
-This is a stripped-down version of SCULPTOR and other basic approaches. Not here is any code used to generate plots for the paper (under submission), nor is any code to work with real measurements. This version uses completely emulated measurements, (which are not used in the paper). Using actual measurement data would require sharing data, which is outside the scope of a submission.
-
-That being said, the core SCULPTOR algorithm is completely specified and would remain essentially unchanged between this and a final version of the paper.
+Nothing here touches the Internet. The measurement data behind the paper's
+emulated evaluation (latencies from hundreds of thousands of /24s to a
+public cloud's peerings) and the code that issues BGP advertisements through
+the PEERING testbed and measures them with RIPE Atlas are not included, as
+sharing them would break anonymity. The optimizer, the routing model, the
+traffic-allocation LPs for every objective, and the evaluation of every
+table column are complete and are the same code paths the paper's numbers
+came from, minus the real-data loaders.
 
 ## Setup
-These instructions are a WIP
 
-0. Get an environment. To run the largest sizes in a day, it generally helps to have 50+ CPUs. I would use a python virtual environment for python package management.
-1. Install all the python packages via 'pip install -r requirements.txt'
-2. Replace the deployment_setup emulations with actual measurements from your deployment/setting.
-3. Get a gurobi license and configure it on your machine. A simple way of configuring the license is to place it in the home directory. We use a WSL student license: https://www.gurobi.com/academia/academic-program-and-licenses/
-4. Create empty directories called cache, data, logs, and runs.
-5. In *worker_comms.py*, add your python path to 'paths'. You can run 'which python' to get your python path.
+Python 3.10+ (developed on 3.12). No commercial solver is needed: LPs are
+solved with HiGHS through SciPy.
 
-### Algorithms
-Contain the implementations of each of the key algorithms we're comparing. "sculptor_advertisements_v3.py" contains SCULPTOR, "painter.py" contains unicast and PAINTER, and "anyopt.py" contains AnyOpt.
+```bash
+python3 -m venv venv && source venv/bin/activate
+pip install -r requirements.txt
+```
 
-Also here is:
+## The one command
 
-*optimal_adv_wrapper.py* which wraps each of the solutions and contains a lot of generic helpful scripts like learning from measurements and so on.
+```bash
+python evaluations/generate_paper_table.py --dpsize small --number_of_deployments 1 --num_training_iter 30
+```
 
-*path_distribution_computer.py*: In SCULPTOR, we have to evaluate the objective lots of times whether this be for exploration or gradient descent. This script/class is a worker bee for computing that objective. 
+This trains every solution type under each of the six paper objectives on
+one random 3-site deployment, evaluates them, and writes the methods ×
+metrics table to `figures/paper_table/`:
 
-*solve_lp_assignment.py*: Interfaces with Gurobi to solve traffic allocations. I.e., for eah given objective specified by "generic_objective.py", this file implements a way of calling Gurobi with the appropriate constraints etc... that map user traffic onto available routes so as to optimize that objective. 
+- `paper_table.tex` / `.csv`: the key columns, in the paper's layout
+  (MLU and intensities normalized to anycast, one-per-peering pinned on top
+  as the reference, best deployable method in bold)
+- `paper_table_full.tex` / `.csv`: every column the suites compute
+- `paper_table_stats.csv`: mean, std and count behind every cell
 
+Runtime on a laptop is a few minutes at `small` with 30 iterations. Every
+objective cell runs in its own subprocess with its own local Ray instance,
+and everything is cached under `cache/`: re-running the command with the
+same `--run_id` loads the table in seconds; a new `--run_id` retrains.
 
+### Knobs
 
-### Generic Helper/Config Scripts
-This is what most of the scripts here fall under, and each has their own purpose. Highlighting the key ones here.
+| flag | meaning |
+|---|---|
+| `--dpsize` | `small` (3 sites), `decent` (10), `med` (30), `large` (100). Larger sizes need many cores and hours. |
+| `--number_of_deployments` | random deployments per objective; the table averages over them |
+| `--num_training_iter` | SCULPTOR gradient-descent iterations per deployment (the paper uses 150) |
+| `--objectives` | comma list; default is all six paper objectives |
+| `--run_id` | cache namespace |
 
-*constants.py*: contains things that we expect to be held constant 
+Environment variables the code honours (all optional): `SCULPTOR_N_WORKERS`
+(Ray worker pool size, default = CPU count), `SCULPTOR_DEPLOYMENT_SEED`
+(pin the random deployment), `SCULPTOR_MC_NUM` (Monte Carlo routing samples
+per objective evaluation), `SCULPTOR_LP_BACKEND=gurobi` (use Gurobi instead
+of HiGHS if you have a license).
 
-*deployment_setup.py* : Emulates deployments, routing preferences, loads latencies, etc.
+## Objectives
 
-*helpers.py*: Miscellaneous functions. Any generic utilities
+Registered once in `core/objective_registry.py`; every consumer (the table
+columns, the evaluation routing, the LP dispatch) derives from that entry.
 
-*worker_comms.py*: Starts up / tears down sockets/processes related to communicating with worker bees.
+| objective | paper section | table columns |
+|---|---|---|
+| `max_util` | Latency + MLU | steady-state latency, max link utilization |
+| `avg_latency` | Dynamic Traffic Failover | latency and % congested under single-ingress and single-site failure; critical flash-crowd and diurnal intensities |
+| `frozen_prefix` | Static Traffic Failover | the same failure metrics with user→prefix assignments frozen |
+| `frac_beyond_optimal` | Latency Sensitive Services | % of traffic within 10 ms of its best option |
+| `joint_priority` | Traffic Classes | high-priority latency, critical bulk ratio |
+| `per_site_cost` | Traffic Cost Across Sites | traffic-weighted site cost |
 
+## Layout
 
-## Specific Demos / Control Flows / Evaluations
+```
+core/
+  sparse_advertisements_v3.py   SCULPTOR: the gradient-descent solver (Sparse_Advertisement_Solver),
+                                the baseline drivers and compare_different_solutions
+  optimal_adv_wrapper.py        shared state: deployment, routing model, measurement bookkeeping
+  path_distribution_computer.py Ray worker: Monte Carlo routing samples + one LP per sample
+  worker_comms.py               worker pool management
+  solve_lp_assignment.py        the traffic-allocation LPs (latency, site cost, priority classes)
+  hard_objectives.py            extension LPs (MLU, latency-sensitive, frozen prefix)
+  frozen_prefix.py              the static-failover (frozen user->prefix) LP
+  generic_objective.py          objective -> LP dispatch, resilience-gradient objective
+  objective_registry.py         THE list of objectives
+  painter.py, anyopt.py         baselines
+  deployment_setup.py           synthetic deployments (sites, peerings, users, capacities, priorities)
+  gpshim.py                     gurobipy-shaped facade over HiGHS
+helpers/                        constants and utilities
+evaluations/
+  generate_paper_table.py       the one command
+  run_cell.py                   one objective cell (train + evaluate) in a subprocess
+  eval_all_solution_types.py    builds deployments, trains every solution type
+  wrapper_eval.py               failure-resilience evaluation and the critical-intensity bisection
+  objectives/                   one evaluation suite per objective
+```
 
-### Objective Functions
+## Adding an objective
 
-Adding a new objective function consists of (a) defining the name of the objective function and (b) implementing that objective function in *solve_lp_assignment.py*. 
-
-Let's say our new objective function is "cool_objective". To implement this objective function, we add a function called *solve_cool_objective* that takes 3 arguments:
-1. an instance of sculptor_advertisements_v3:Sculptor_Advertisement_Solver (sas). sas provides us the properties of the deployment such as the user groups and their traffic volumes. 
-2. routed_through_ingress which is a dictionary mapping prefixes -> user indices -> path. The interpretation of this object is that it is one possible realization of how all the users route to the different prefixes. For the most part, this object should be passed to solve_lp_assignment:get_paths_by_ug which returns a list of all <UG, popp> pairs and a dictionary mapping users to all their available paths.
-3. objective function name string
-
-In addition to this new function, update the function mapping in generic_lp_functions. You may also be interested in updating 'get_obj_fn', although that is not necessary.
-
-
-Given these arguments, *solve_cool_objective* should return a dictionary of results containing:
-1. objective: the final objective function value
-2. solved: the status from the gurobi solver
-3. paths_by_ug: a dictionary mapping users to a list of (poppi, vol_pct) where poppi is a path the user takes and vol_pct is the percent of that users traffic volume allocated to a path. All vol_pcts for a given user should add to 1.
-4. other results
-
-The other results usually involve the "solution", i.e., how traffic should be allocated to paths. For example, this might be a user_group, prefix -> volume amount mapping or something similar. You can use the other functions in this file as examples.
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+1. Implement the allocation LP: a function `(sas, routed_through_ingress, obj, **kwargs)`
+   returning `{'objective', 'solved', 'paths_by_ug', 'lats_by_ug', ...}` (see
+   `core/hard_objectives.py` for examples; objectives are benefits, higher is better).
+2. Add an evaluation suite under `evaluations/objectives/` exposing `OBJECTIVES` and `run(ctx)`.
+3. Register an `ObjectivePlugin` in `core/objective_registry.py` naming both, plus the
+   table columns. Nothing else needs editing.

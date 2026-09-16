@@ -1,101 +1,73 @@
+"""Synthetic deployment construction.
+
+Builds the `deployment` dict that drives every algorithm. Key entry
+points:
+
+  - `get_random_deployment(dpsize, **kw)`            synthesize a random
+                                                     deployment of the
+                                                     requested size
+  - `get_random_deployment_by_size(problem_size)`    same with size as a
+                                                     numeric key
+  - `get_link_capacities(deployment, scale_factor)`  derive capacities
+                                                     from anycast load
+                                                     (anycast-load
+                                                     methodology)
+
+The deployment dict contains: `popps` (PoP+peer pairs), `ugs` (user
+groups), `ug_perfs` (per-UG latency to each popp), `ug_to_vol` (per-UG
+traffic volume), `link_capacities`, `ingress_priorities` (BGP rank order
+per UG), `n_prefixes`, `dpsize`, and various derived caches.
+
+Env-var hooks:
+  - `SCULPTOR_SCALE_FACTOR`  override the link-capacity headroom factor
+  - `SCULPTOR_VOL_SPREAD`    log-uniform per-UG volume spread
+"""
+
+# run-as-script bootstrap: this module lives in a package now,
+# so put the repo root on sys.path before importing siblings.
+import os as _os, sys as _sys
+_REPO_ROOT = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
+if _REPO_ROOT not in _sys.path:
+    _sys.path.insert(0, _REPO_ROOT)
+
 import tqdm, numpy as np
-from constants import *
-from helpers import *
+from helpers.constants import *
+from helpers.helpers import *
+import math
+from random import sample
+
+# Deployment-setup diagnostics get their own directory;
+# they are debugging aids, not dashboard or paper figures.
+_DEPLOY_FIG_DIR = 'figures/deployment_debugging'
+try:
+    os.makedirs(_DEPLOY_FIG_DIR, exist_ok=True)
+except OSError:
+    pass  # read-only cwd on a worker; the savefig calls are gated anyway
+
 
 def get_random_ingress_priorities(deployment):
-	## Simulate random ingress priorities for each UG
+	"""Ingress preferences for every user group: a uniformly random permutation
+	of the ingresses that UG can reach. There is no anycast anchor, AS grouping
+	or distance ranking, so the winning ingress under an advertisement is
+	maximally unpredictable from the deployment's structure."""
 	ug_perfs = deployment['ug_perfs']
-	ug_anycast_perfs = deployment['ug_anycast_perfs']
-	pop_to_loc = deployment['pop_to_loc']
-	metro_loc = deployment['metro_loc']
-	provider_popps = deployment['provider_popps']
-	provider_ases = list(set(peer for pop,peer in provider_popps))
-
-
 	ingress_priorities = {}
-	dist_cache = {}
-	for ug in tqdm.tqdm(ug_perfs,desc="Assigning ingress priorities randomly."):
-		ingress_priorities[ug] = {}
-		## approximate the anycast interface by getting the one with closest latency
-		popps = list(ug_perfs[ug])
-
-		non_provider_popps = get_difference(popps, provider_popps)
-		if len(non_provider_popps) > 0:
-			perfs = np.array([ug_perfs[ug][popp] for popp in non_provider_popps])
-			## anycast is the most favored peer
-			probably_anycast = non_provider_popps[np.argmin(np.abs(perfs - ug_anycast_perfs[ug]))]
-			priorities = {probably_anycast:0}
-		else:
-			perfs = np.array([ug_perfs[ug][popp] for popp in popps])
-			## anycast is the most favored ingress
-			probably_anycast = popps[np.argmin(np.abs(perfs - ug_anycast_perfs[ug]))]
-			priorities = {probably_anycast:0}
-
-		other_peerings = list(get_difference(list(ug_perfs[ug]), [probably_anycast]))
-		if len(other_peerings) > 0:
-			### Model 
-			## user has a preferred provider
-			## shortest path within that preferred provider
-			## user prefers peering connections to providers, random preference in valid peers
-			## random violations of the model
-
-			op_by_as = {}
-			for pop,peer in other_peerings:
-				try:
-					op_by_as[peer].append((pop,peer))
-				except KeyError:
-					op_by_as[peer] = [(pop,peer)]
-
-			priority_counter = 1
-			ases = list(op_by_as)
-			these_non_provider_ases = get_difference(ases, provider_ases)
-			these_provider_ases = get_intersection(ases, provider_ases)
-			np.random.shuffle(these_non_provider_ases)
-			np.random.shuffle(these_provider_ases)
-			ases = these_non_provider_ases + these_provider_ases
-			np.random.shuffle(ases) ### Not prefer-peer
-			for _as in ases:
-				associated_dists = []
-				this_as_peerings = op_by_as[_as]
-				for popp in this_as_peerings:
-					try:
-						d = dist_cache[pop_to_loc[popp[0]], metro_loc[ug[0]]]
-					except KeyError:
-						d = geopy.distance.geodesic(
-							pop_to_loc[popp[0]], metro_loc[ug[0]]).km
-						# add noise to break ties
-						dist_cache[pop_to_loc[popp[0]], metro_loc[ug[0]]] = d
-					d += .01 * np.random.uniform()
-					associated_dists.append(d)
-				ranked_peerings_by_dist = sorted(zip(associated_dists,this_as_peerings), key = lambda el : el[0])
-				for _,pi in ranked_peerings_by_dist:
-					priorities[pi] = priority_counter
-					priority_counter += 1
-
-			## randomly flip some priorities
-			if len(priorities) > 1:
-				for pi in list(priorities):
-					if np.random.random() < .05:
-						other_pi = list(get_difference(list(priorities), [pi]))[np.random.choice(len(priorities)-1)]
-						tmp = copy.copy(priorities[pi])
-						priorities[pi] = copy.copy(priorities[other_pi])
-						priorities[other_pi] = tmp
-						# print("Randomly flipping {}, popp {} and {}".format(ug,pi,other_pi))
-
-		for popp,priority in priorities.items():
-			ingress_priorities[ug][popp] = priority
-		# if np.random.random() > .999:
-		# 	print("{} -- {}".format(ug, ingress_priorities[ug]))
+	for ug in tqdm.tqdm(ug_perfs, desc="Assigning ingress priorities randomly."):
+		these_popps = list(ug_perfs[ug])
+		order = np.random.permutation(len(these_popps))
+		ingress_priorities[ug] = {popp: int(order[i]) for i, popp in enumerate(these_popps)}
 	return ingress_priorities
 
-def get_link_capacities(deployment, scale_factor=1.3, verb=True, **kwargs):
-	if not deployment.get('simulated',True):
-		## we set these by actually measuring things
-		return {popp: NON_SIMULATED_LINK_CAPACITY for popp in deployment['popps']}
 
-	# controls backup volume we have, therefore how hard the resilience
-	# problem is to solve
-	EASYNESS_MULT = .01 # (hard)
+def get_link_capacities(deployment, scale_factor=1.1, verb=True, **kwargs):
+
+	# SCULPTOR_SCALE_FACTOR overrides the headroom-over-anycast multiplier
+	# used in the anycast-load methodology. 1.0 = caps exactly match
+	# anycast load (zero slack); >1 adds headroom.
+	_sf_env = os.environ.get('SCULPTOR_SCALE_FACTOR')
+	if _sf_env is not None:
+		scale_factor = float(_sf_env)
+
 
 	popps = deployment['popps']
 	ug_perfs = deployment['ug_perfs']
@@ -103,13 +75,15 @@ def get_link_capacities(deployment, scale_factor=1.3, verb=True, **kwargs):
 	provider_popps = deployment['provider_popps']
 	ugs = deployment['ugs']
 
-	all_pops = list(set([popp[0] for popp in popps]))
+	all_pops = sorted(set([popp[0] for popp in popps]))
 
 	# vol best is the client volume per popp if everyone went to their lowest latency link
 	# vol popp is reachable volume for a popp
 	vol_best,vol_popp = {popp: 0 for popp in popps}, {popp:0 for popp in get_difference(popps,provider_popps)}
 	popp_to_ug = {}
 	
+
+
 	for ug in ug_perfs:
 		these_popps = list(ug_perfs[ug])
 		best_performer = these_popps[np.argmin([ug_perfs[ug][popp] for popp in these_popps])]
@@ -125,6 +99,7 @@ def get_link_capacities(deployment, scale_factor=1.3, verb=True, **kwargs):
 
 	## Maximum volume a peer should be expected to handle
 	max_peer_volume = np.max(list([v for popp,v in vol_best.items() if popp not in provider_popps]))
+
 
 	## Compute anycast load on each link
 	ingress_priorities = deployment['ingress_priorities']
@@ -161,6 +136,8 @@ def get_link_capacities(deployment, scale_factor=1.3, verb=True, **kwargs):
 			n_prov += anycast_load[popp]
 		anycast_link_utils.append(anycast_load[popp] / link_capacities[popp])
 
+	if verb:
+		print("provider volume makes up {} of total anycast".format(round(100*n_prov/n_tot,2)))
 	vol_by_metro = {}
 	for metro,asn in ugs:
 		try:
@@ -172,108 +149,44 @@ def get_link_capacities(deployment, scale_factor=1.3, verb=True, **kwargs):
 		total_v = ug_to_vol[ug]
 		total_available_v = sum([link_capacities[popp] for popp in ug_perfs[ug]])
 		oversubscriptions[ug] = total_available_v / total_v
+	# 	print("Vol by metro: ")
 
-	### For each pop, what is the distribution of load along its pops assuming 1pp scheme?
+
+		### For each pop, the distribution of load across its peerings under one prefix per peering
 	swings_by_pop = []
 	for pop in all_loads_by_popp_across_pops:
 		this_arr = {popp: sum(all_loads_by_popp_across_pops[pop][popp]) for popp in all_loads_by_popp_across_pops[pop]}
 		vthis_arr = {popp: np.var(all_loads_by_popp_across_pops[pop][popp])/np.mean(all_loads_by_popp_across_pops[pop][popp]) for popp in all_loads_by_popp_across_pops[pop]}
 		ol_this_arr = {popp: sum(all_loads_by_popp_across_pops[pop][popp])/link_capacities[popp] for popp in all_loads_by_popp_across_pops[pop]}
 		swings_by_pop = swings_by_pop + list(ol_this_arr.values())
+
 	
 	return link_capacities
 
+
 def get_bulk_vol(deployment):
-	if 'actual' not in deployment['dpsize']:
-		bulk_vol = {ug:v*BULK_MULTIPLIER * .1 for ug,v in deployment['ug_to_vol'].items()}
-	else:
-		bulk_vol = {ug:v*BULK_MULTIPLIER for ug,v in deployment['ug_to_vol'].items()}
+	bulk_vol = {ug:v*BULK_MULTIPLIER * .1 for ug,v in deployment['ug_to_vol'].items()}
 	return bulk_vol
 
-def get_random_ug_to_vol(deployment):
-	## Set UG vols to balance non-provider expected volume
-	ugs = deployment['ugs']
-	popps = deployment['popps']
-	provider_popps = deployment['provider_popps']
-	ug_perfs = deployment['ug_perfs']
 
+def get_random_site_costs(deployment, **kwargs):
+	all_sites = sorted(list(set(pop for pop,peer in deployment['popps'])))
+	print('all_sites', all_sites)
 
-	ug_to_vol = {ug:.5 + 1000 * np.random.random() for ug in ugs}
-	non_provider_popps = get_difference(popps,provider_popps)
-	popp_to_ug = {popp:[] for popp in non_provider_popps}
-	for ug in ug_perfs:
-		for popp in ug_perfs[ug]:
-			if popp in provider_popps:
-				continue
-			popp_to_ug[popp].append(ug)
-	def calc_popp_vol(ugv):
-		popp_vol = {popp:sum(ugv[ug] for ug in popp_to_ug[popp]) for popp in popp_to_ug}
-		return popp_vol
-
-	last_r = 100000
-	max_n_iter = 1
-	end = False
-	_iter = 0
-	vol_by_metro = {}
-	for metro,asn in ugs:
-		try:
-			vol_by_metro[metro] += ug_to_vol[(metro,asn)]
-		except KeyError:
-			vol_by_metro[metro] = ug_to_vol[(metro,asn)]
-	while not end:
-		## Tries to increase low-volume ingress expected volume by inflating user volumes
-		## I.e., attempts to deal with low target counts in certain ingresses
-		popp_vols = calc_popp_vol(ug_to_vol)
-		all_vols = list([popp_vols[popp] for popp in non_provider_popps])
-
-		ranked_vols = np.argsort(all_vols)
-		min_popp,max_popp = non_provider_popps[ranked_vols[0]],non_provider_popps[ranked_vols[-1]]
-		curr_min_ind = 1
-		while len(get_difference(popp_to_ug[min_popp], popp_to_ug[max_popp])) == 0:
-			min_popp = non_provider_popps[ranked_vols[curr_min_ind]]
-			curr_min_ind += 1
-			if min_popp == max_popp:
-				end = True
-				break
-
-		min_vol,max_vol = popp_vols[min_popp],popp_vols[max_popp]
-		
-		this_r = max_vol / min_vol
-		if this_r < 1.1:
-			end = True
-		for ug in popp_to_ug[min_popp]:
-			if ug in popp_to_ug[max_popp]: continue
-			# print("multiplying {}".format(ug))
-			ug_to_vol[ug] = ug_to_vol[ug] * 1.2
-		
-		if _iter == max_n_iter:
-			break
-			
-		if _iter > 1000 and last_r <= this_r:
-			break
-
-		last_r = copy.copy(this_r)
-		_iter += 1
-	vol_by_metro = {}
-	for metro,asn in ugs:
-		try:
-			vol_by_metro[metro] += ug_to_vol[(metro,asn)]
-		except KeyError:
-			vol_by_metro[metro] = ug_to_vol[(metro,asn)]
-	### normalize each metro to be random between 1 and 10
-	normal_factor = {metro: 1+9*np.random.random() for metro in vol_by_metro}
-	for ug in ugs:
-		ug_to_vol[ug] = ug_to_vol[ug] * normal_factor[ug[0]] / vol_by_metro[ug[0]]
-
-	# Normalize
-	max_vol = np.max(list(ug_to_vol.values()))
-	for ug in ug_to_vol:
-		ug_to_vol[ug] = ug_to_vol[ug] / max_vol
-
-	return ug_to_vol
+	return {s: np.random.random() for s in all_sites}
 
 
 problem_params = {
+	'really_friggin_small': {
+		'n_metro': 5,
+		'n_asn': 15,
+		'n_peer': 20,
+		'n_pop': 2, 
+		'max_popp_per_ug': 4, 
+		'max_peerings_per_pop': 10,
+		'min_peerings_per_pop': 4,
+		'n_providers': 2,
+	},
 	'small': {
 		'n_metro': 15,
 		'n_asn': 15,
@@ -317,6 +230,15 @@ problem_params = {
 }
 
 def get_random_deployment(problem_size, **kwargs):
+	# SCULPTOR_DEPLOYMENT_SEED makes A/B trials share a problem instance.
+	# We seed both numpy and Python random; get_random_deployment_by_size
+	# uses np.random extensively.
+	_seed = os.environ.get('SCULPTOR_DEPLOYMENT_SEED')
+	if _seed is not None:
+		_s = int(_seed)
+		np.random.seed(_s)
+		import random as _random
+		_random.seed(_s)
 	return get_random_deployment_by_size(problem_size, **kwargs)
 
 def get_random_deployment_by_size(problem_size, **kwargs):
@@ -326,8 +248,16 @@ def get_random_deployment_by_size(problem_size, **kwargs):
 	sizes = problem_params[problem_size]
 
 	### Probably update this to be a slightly more interesting model later
-	random_latency = lambda : np.random.uniform(1,10) #lambda : np.random.uniform(MIN_LATENCY, MAX_LATENCY)
-	random_transit_provider_latency = lambda : np.random.uniform(3,10) #lambda : np.random.uniform(MIN_LATENCY*1.3, MAX_LATENCY)
+	# SCULPTOR_LAT_SPREAD: multiplier m on the within-tier latency noise
+	# (peer U(1,10), provider U(3,10) stretched about their lower edge).
+	# m=1 (default) leaves the draws unchanged; m>1 makes routes into the
+	# same PoP genuinely different so the model's marginalization over
+	# unknown priorities carries real variance. RNG consumption per call
+	# does not depend on m, so a fixed SCULPTOR_DEPLOYMENT_SEED keeps the
+	# same topology across m values.
+	_lat_spread = float(os.environ.get('SCULPTOR_LAT_SPREAD', '1'))
+	random_latency = lambda : 1 + (np.random.uniform(1,10) - 1) * _lat_spread
+	random_transit_provider_latency = lambda : 3 + (np.random.uniform(3,10) - 3) * _lat_spread
 
 	# testing ideas for learning over time
 	pops = [str(el) for el in np.arange(0,sizes['n_pop'])]
@@ -337,7 +267,16 @@ def get_random_deployment_by_size(problem_size, **kwargs):
 	metros = np.arange(0,sizes['n_metro'])
 	metro_loc = {metro:random_loc() for metro in metros}
 	asns = np.arange(sizes['n_asn'])
-	ug_to_vol = {(metro,asn): 1 + 10 * np.random.random() for metro in metros for asn in asns}
+	# SCULPTOR_VOL_SPREAD: when set to s, draw volumes log-uniformly as
+	# exp(s * U) with U ~ Uniform[0,1]. s=0 → all volumes 1.0 (no variance);
+	# s grows → larger CV (s=2 ≈ 0.56, s=4 ≈ 1.04, s=6 ≈ 1.42). When unset
+	# a uniform [1, 11] draw is used (same RNG consumption per UG).
+	_vs_env = os.environ.get('SCULPTOR_VOL_SPREAD')
+	if _vs_env is not None:
+		_vs = float(_vs_env)
+		ug_to_vol = {(metro,asn): float(np.exp(_vs * np.random.random())) for metro in metros for asn in asns}
+	else:
+		ug_to_vol = {(metro,asn): 1 + 10 * np.random.random() for metro in metros for asn in asns}
 	ug_perfs = {ug: {} for ug in ug_to_vol}
 	peers = np.arange(0,sizes['n_peer'])
 	popps = []
@@ -351,19 +290,39 @@ def get_random_deployment_by_size(problem_size, **kwargs):
 		for peer in some_peers:
 			popps.append((str(pop),str(peer)))
 	provider_popps = [popp for popp in popps if int(popp[1]) < n_providers]
+	# SCULPTOR_LAT_MODEL=geo: realistic latencies instead of the 3-tier toy
+	# model. lat = geodesic_ms * 1.3 + U(-s, s) with s ~ U(30,50) (10% of
+	# draws s ~ U(50,100)), floored at the geodesic (speed-of-light floor);
+	# geodesic_ms = km/100 (~1ms RTT per 100km of fiber). Noise dominates
+	# structure, which is the point: the winning route is no longer
+	# predictable from geography. Default 'tiered' is the 3-tier model.
+	_lat_model = os.environ.get('SCULPTOR_LAT_MODEL', 'tiered')
+	# SCULPTOR_GEO_NOISE: multiplier on the geo model's noise spread
+	# (default 1 = the +/-30-50ms, 10% up to 100ms spec).
+	_geo_noise = float(os.environ.get('SCULPTOR_GEO_NOISE', '1'))
+	def geo_lat(pop, metro, provider_extra=0):
+		geo_ms = geopy.distance.geodesic(pop_to_loc[pop], metro_loc[metro]).km / 100.0
+		s = np.random.uniform(50, 100) if np.random.random() < 0.1 else np.random.uniform(30, 50)
+		return max(geo_ms, geo_ms * 1.3 + np.random.uniform(-1, 1) * s * _geo_noise + provider_extra)
 	for ug in ug_to_vol:
 		some_poppsi = np.random.choice(np.arange(len(popps)), size=np.random.randint(3,sizes['max_popp_per_ug']), replace=False)
 		some_popps = [popps[i] for i in some_poppsi]
 		sorted_dists = sorted(pops, key = lambda pop : geopy.distance.geodesic(pop_to_loc[pop], metro_loc[ug[0]]).km )
 		for popp in some_popps:
-			base_lat = [i for i,pop in enumerate(sorted_dists) if pop == popp[0]][0] * 10
-			ug_perfs[ug][popp] = base_lat + random_latency()
+			if _lat_model == 'geo':
+				ug_perfs[ug][popp] = geo_lat(popp[0], ug[0])
+			else:
+				base_lat = [i for i,pop in enumerate(sorted_dists) if pop == popp[0]][0] * 10
+				ug_perfs[ug][popp] = base_lat + random_latency()
 		for popp in provider_popps:
 			# All UGs have routes through deployment providers
 			# Assume for now that relationships don't depend on the PoP
 			# also assume these performances are probably worse
-			base_lat = [i for i,pop in enumerate(sorted_dists) if pop == popp[0]][0] * 10
-			ug_perfs[ug][popp] = base_lat + random_transit_provider_latency()
+			if _lat_model == 'geo':
+				ug_perfs[ug][popp] = geo_lat(popp[0], ug[0], provider_extra=2)
+			else:
+				base_lat = [i for i,pop in enumerate(sorted_dists) if pop == popp[0]][0] * 10
+				ug_perfs[ug][popp] = base_lat + random_transit_provider_latency()
 	ugs = list(ug_to_vol)
 	ug_anycast_perfs = {ug:np.random.choice(list(ug_perfs[ug].values())) for ug in ugs}
 		
@@ -394,6 +353,9 @@ def get_random_deployment_by_size(problem_size, **kwargs):
 	bulk_vol = get_bulk_vol(deployment)
 	deployment['ug_to_bulk_vol'] = bulk_vol
 	deployment['whole_deployment_ug_to_bulk_vol'] = bulk_vol
+
+	site_costs = get_random_site_costs(deployment, **kwargs)
+	deployment['site_costs'] = site_costs
 
 	print("----Done Creating Random Deployment-----")
 	print("Deployment has {} users, {} popps, {} pops".format(

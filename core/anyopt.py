@@ -1,9 +1,17 @@
-import numpy as np,time, tqdm, copy
-from optimal_adv_wrapper import Optimal_Adv_Wrapper
-from helpers import *
+"""AnyOpt baseline strategy.
 
-from deployment_setup import *
-from worker_comms import Worker_Manager
+Implements `Anyopt_Adv_Solver`, the AnyOpt baseline SCULPTOR is compared
+against. AnyOpt does monte-carlo random search over advertisement
+matrices; for each sampled advertisement, it estimates the expected
+latency benefit and keeps the best one seen.
+
+Invoked from `Sparse_Advertisement_Wrapper.solve_anyopt` in
+sparse_advertisements_v3.py. Runs in a separate subprocess concurrently
+with sparse training (see `_PARALLEL_STRATEGY_NAMES`).
+"""
+import numpy as np,time, tqdm, copy
+from core.optimal_adv_wrapper import Optimal_Adv_Wrapper
+from helpers.helpers import *
 
 class Anyopt_Adv_Solver(Optimal_Adv_Wrapper):
 	### Solves for optimal advertisement using ideas from here
@@ -16,7 +24,7 @@ class Anyopt_Adv_Solver(Optimal_Adv_Wrapper):
 
 	def solve(self):
 		## First, anyopt learns all the pairwise preferences from every client to every transit
-		## provider. anyopt then solve for the optimal subset of those popps to enable using monte-carlo?
+		## provider. anyopt then solve for the optimal subset of those popps to enable using Monte Carlo sampling.
 		## i.e., simulate 1000 scenarios and pick the best one
 		## Then add remaining non-transit popps one by one (randomly). If popp reduces latency,
 		## keep it. ('one-pass' approach). We randomly choose the prefix against which to
@@ -95,31 +103,4 @@ class Anyopt_Adv_Solver(Optimal_Adv_Wrapper):
 
 
 		self.verbose = save_verb
-
-def main():
-	try:
-		import sys
-		np.random.seed(31415)
-		dpsize = sys.argv[1]
-		deployment = get_random_deployment(dpsize)
-
-		lambduh = .0001
-		gamma = 2.0
-		n_prefixes = deployment_to_prefixes(deployment)
-		sas = Anyopt_Adv_Solver(deployment, n_prefixes=n_prefixes)
-		wm = Worker_Manager(sas.get_init_kwa(), deployment)
-		wm.start_workers()
-		sas.set_worker_manager(wm)
-		sas.solve(cd=3000)
-
-	except:
-		import traceback
-		traceback.print_exc()
-	finally:
-		wm.stop_workers()
-
-
-if __name__ == "__main__":
-	main()
-
 

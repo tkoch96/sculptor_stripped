@@ -1,0 +1,6 @@
+numpy
+scipy>=1.9
+highspy
+tqdm
+geopy
+ray[default]

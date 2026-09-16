@@ -1,18 +1,50 @@
+"""Optimal_Adv_Wrapper — shared base class for all advertisement strategies.
+
+Holds the per-deployment state (UG list, popps, link capacities, BGP
+preferences, traffic volumes, LP caches) and the cross-strategy helpers
+that operate on it (`measure_ingresses`, `update_deployment`,
+`calculate_user_choice`, `solve_lp_with_failure_catch`, etc.).
+
+`Sparse_Advertisement_Wrapper` (in sparse_advertisements_v3.py), `Painter_Adv_Solver`
+(painter.py), and `Anyopt_Adv_Solver` (anyopt.py) all extend this class.
+The Ray actor `Path_Distribution_Computer` (path_distribution_computer.py)
+also extends it, so workers have the same deployment state shape as the
+driver.
+
+The worker pool is attached externally via `set_worker_manager(wm)` rather
+than constructed here, to keep the cycle worker_comms → wrapper → solver
+avoidable. `get_worker_manager()` returns the optional `self.worker_manager`
+attribute that callers like the gradient probe rely on.
+
+`clear_lp_caches()` drops the driver-side `linear_prog_soln_cache` between
+eval phases. Each cached LP on a large deployment is a few MB; without
+periodic clears the cache grows to multi-GB across the full eval pipeline.
+"""
 import numpy as np, time, tqdm, multiprocessing
 np.setbufsize(262144*8)
 np.set_printoptions(precision=5)
-from constants import *
-from helpers import *
+from helpers.constants import *
+from helpers.helpers import *
 from subprocess import call, check_output
-from generic_objective import Generic_Objective
-from worker_comms import Worker_Manager
-from solve_lp_assignment import *
+from core.generic_objective import Generic_Objective, make_objective
+# Worker_Manager is set on instances externally via set_worker_manager()
+# from the driver (e.g. eval_all_solution_types, experiments.run_objective).
+# Importing it here would create a worker_comms ->
+# path_distribution_computer ->
+# optimal_adv_wrapper cycle; this module only needs the *instance* on
+# `self.worker_manager`, not the class itself.
+from core.solve_lp_assignment import *
 from scipy.sparse import csr_matrix, lil_matrix
+
+# SCULPTOR_OPP_ONCE=1: per-process memo for compute_one_per_peering_solution
+# (driver-side). Keyed by a content fingerprint of every input the solve
+# reads; capped small since entries are a few MB on large deployments.
+_OPP_SOLN_MEMO = {}
 
 
 class Optimal_Adv_Wrapper:
 	### Wrapper class for all solutions to finding optimal advertisements
-	def __init__(self, deployment, lambduh=1.0, verbose=True, gamma=0, **kwargs):
+	def __init__(self, deployment, lambduh=0, verbose=True, gamma=0, **kwargs):
 		self.solution_type = "None"
 		self.verbose = verbose
 		self.ts_loop = time.time()
@@ -23,7 +55,11 @@ class Optimal_Adv_Wrapper:
 		self.with_capacity = kwargs.get('with_capacity', False)
 		self.n_prefixes = kwargs.get('n_prefixes')
 
-		self.generic_objective = Generic_Objective(self, kwargs.get('generic_objective', 'avg_latency'), **kwargs)
+		# gamma is a NAMED param (never lands in **kwargs): forward it
+		# explicitly or the objective sees gamma_target=0
+		self.generic_objective = make_objective(
+			self, kwargs.get('generic_objective', 'avg_latency'),
+			gamma=gamma, **{k: v for k, v in kwargs.items() if k != 'gamma'})
 
 		self.calc_cache = Calc_Cache()
 
@@ -37,16 +73,60 @@ class Optimal_Adv_Wrapper:
 		self.worker_manager = wm
 
 	def get_worker_manager(self):
-		return self.worker_manager
+		# Safe access: subprocesses (parallel-strategies path) never call
+		# set_worker_manager and thus don't have the attribute. Callers that
+		# need the manager handle None / AttributeError defensively.
+		return getattr(self, 'worker_manager', None)
 
 	def get_n_workers(self):
-		return self.worker_manager.get_n_workers()
+		# Raise AttributeError when no workers so existing try/except blocks
+		# (e.g. update_deployment's worker-sync clause) detect "no workers"
+		# and gracefully skip. Callsites that need a numeric default should
+		# use _get_n_workers_safe() instead.
+		wm = getattr(self, 'worker_manager', None)
+		if wm is None:
+			raise AttributeError("worker_manager is None (no Ray pool)")
+		return wm.get_n_workers()
+
+	def _get_n_workers_safe(self):
+		"""Like get_n_workers but returns 0 instead of raising when no pool."""
+		try:
+			return self.get_n_workers()
+		except AttributeError:
+			return 0
 
 	def send_receive_workers(self, msg):
-		return self.worker_manager.send_receive_workers(msg)
+		wm = getattr(self, 'worker_manager', None)
+		if wm is None:
+			# No-op: cheap-strategy subprocess has no worker pool, but a few
+			# code paths (clear_caches, measure_ingresses' cache reset) still
+			# emit broadcast messages. Silently drop them.
+			return None
+		return wm.send_receive_workers(msg)
 
 	def send_receive_worker(self, worker_i, msg):
-		return self.worker_manager.send_receive_worker(worker_i, msg)
+		wm = getattr(self, 'worker_manager', None)
+		if wm is None:
+			return None
+		return wm.send_receive_worker(worker_i, msg)
+
+	def clear_lp_caches(self):
+		"""Drop the driver-side LP solution cache.
+
+		Each cached LP result on a large deployment is a few MB
+		(raw_solution dict + paths_by_ug + available_paths + per-UG latency
+		array). The eval phases populate thousands of unique entries (one
+		per failure scenario × per inflated deployment × per strategy),
+		which adds up to multiple GB on the driver -- enough to exhaust
+		memory when combined with sparse / painter accumulated state. Eval phases
+		don't share LP results across phases, so it's safe to drop the
+		whole cache between phases.
+		"""
+		self.linear_prog_soln_cache = {
+			'regular': {},
+			'failure_catch': {},
+			'penalty': {},
+		}
 
 	def clear_caches(self):
 		self.measured_prefs = {ug: {popp: Ing_Obj(popp) for popp in \
@@ -67,7 +147,13 @@ class Optimal_Adv_Wrapper:
 		self.calc_cache.clear_new_measurement_caches()
 		self.this_time_ip_cache = {}
 		msg = pickle.dumps(['reset_new_meas_cache',()])
-		self.send_receive_workers(msg)
+		try:
+			self.send_receive_workers(msg)
+		except AttributeError:
+			# No worker_manager set (e.g. running in a parallel-strategies
+			# subprocess that doesn't have access to the Ray pool). The
+			# clear_caches sibling has the same guard.
+			pass
 
 	def get_cache(self):
 		return self.calc_cache.get_cache()
@@ -81,22 +167,18 @@ class Optimal_Adv_Wrapper:
 			'with_capacity': self.with_capacity,
 			'save_run_dir': self.save_run_dir,
 		}
+		# Carried in init_kwa, NOT read from the env in the actor: Ray
+		# workers are pre-started by the raylet and do NOT inherit env
+		# changes the driver makes after ray.init(), so SCULPTOR_MC_NUM set
+		# by the driver would reach the actors as unset. init_kwa IS
+		# pickled to every actor, so it is the channel that works, on one
+		# node or many.
+		kwa['mc_num'] = int(os.environ.get('SCULPTOR_MC_NUM', DEFAULT_MC_NUM))
 		kwa['generic_objective'] = self.generic_objective.obj
 		return kwa
 
-	def adv_rep_to_adv(self, adv_rep):
-		## Adv rep is a dictionary whose keys are popp,prefix pairs. Signifies which components are "on"
-
-		n_prefixes = max(list([prefix_i for _,prefix_i in adv_rep])) + 1
-		adv = np.zeros((self.n_popps, n_prefixes))
-		for popp,prefix_i in adv_rep:
-			if popp not in self.popps: continue
-			adv[self.popp_to_ind[popp], prefix_i] = .55
-
-		return adv
 
 	def solve_lp_assignment(self, adv, **kwargs):
-		self.enforce_loaded_rwmw()
 		cache_rep = tuple(np.where(threshold_a(adv).flatten())[0])
 		computing_best_lats = kwargs.get('computing_best_lats', False)
 		try:
@@ -108,46 +190,11 @@ class Optimal_Adv_Wrapper:
 		except KeyError:
 			pass
 		ret = solve_lp_assignment(self, adv, **kwargs)
-		# ret = solve_lp_assignment(self, adv, **kwargs)
 		
 		self.linear_prog_soln_cache['regular'][cache_rep, computing_best_lats] = ret
 		return ret
 
-	# def load_solution_realworld_measure_wrapper(self, solution_type, deployment):
-	# 	solution_type_to_need_load = { ### solution type -> information that needs loading
-	# 		'sculptor': 'sculptor',
-	# 		'painter': 'painter',
-	# 		'anycast': 'sculptor',
-	# 		'one_per_pop': 'sculptor',
-	# 		'one_per_peering': 'None',
-	# 	}
-	# 	if self.solution_type != solution_type_to_need_load[solution_type]:
-	# 		self.update_deployment(deployment)
-	# 		self.get_realworld_measure_wrapper()
-	# 		self.solution_type = solution_type_to_need_load[solution_type]
-	# 		self.get_realworld_measure_wrapper()
-
-	def load_solution_realworld_measure_wrapper(self, solution_type, **kwargs):
-		solution_type_to_need_load = { ### solution type -> information that needs loading
-			'sculptor': 'sculptor',
-			'painter': 'painter',
-			'anycast': 'sculptor',
-			'one_per_pop': 'sculptor',
-			'one_per_peering': 'None',
-		}
-		if self.solution_type != solution_type_to_need_load[solution_type]:
-			self.get_realworld_measure_wrapper(**kwargs)
-			self.solution_type = solution_type_to_need_load[solution_type]
-			self.get_realworld_measure_wrapper(**kwargs)
-
-	def deload_realworld_measure_wrapper(self, deployment):
-		## Deloads the real world measure wrapper, and by setting solution_type to None, you don't load any information
-		self.solution_type = "None"
-		deployment = copy.deepcopy(deployment) ## avoid annoying errors
-		self.update_deployment(deployment)
-
 	def solve_lp_with_failure_catch(self, adv, **kwargs):
-		self.enforce_loaded_rwmw()
 		cache_rep = tuple(np.where(threshold_a(adv).flatten())[0])
 		computing_best_lats = kwargs.get('computing_best_lats', False)
 		try:
@@ -168,24 +215,7 @@ class Optimal_Adv_Wrapper:
 			pass
 		return ret
 
-	def solve_lp_lagrange(self, adv, **kwargs):
-		self.enforce_loaded_rwmw()
-		cache_rep = tuple(np.where(threshold_a(adv).flatten())[0])
-		computing_best_lats = kwargs.get('computing_best_lats', False)
-		try:
-			if kwargs.get('verb') or kwargs.get('smallverb') or kwargs.get('really_bad_fail'):
-				# print("Note, verbose is on so we're ignoring LP cache in WFC")
-				raise KeyError
-			ret = self.linear_prog_soln_cache['lagrange'][cache_rep, computing_best_lats]
-			return copy.deepcopy(ret)
-		except KeyError:
-			pass
-		ret = solve_lp_assignment_lagrange(self, adv, **kwargs)
-		self.linear_prog_soln_cache['lagrange'][cache_rep, computing_best_lats] = copy.deepcopy(ret)
-		return ret
-
 	def solve_lp_with_failure_catch_weighted_penalty(self, adv, opt_adv, **kwargs):
-		self.enforce_loaded_rwmw()
 			
 		cache_rep = tuple(np.where(threshold_a(np.concatenate([adv,opt_adv],axis=1)).flatten())[0])
 		computing_best_lats = kwargs.get('computing_best_lats', False)
@@ -247,6 +277,47 @@ class Optimal_Adv_Wrapper:
 		else:
 			advs = advs_with_iternum
 
+		# Parallel-strategies subprocess fallback: when there's no Ray worker
+		# pool (e.g. anyopt running in a subprocess), do the LP solves serially
+		# in-process via the same solve_lp_with_failure_catch path. Slower at
+		# scale but correct, and only triggers in the subprocess context.
+		if len(advs) > 0 and self._get_n_workers_safe() == 0:
+			for fields in advs:
+				if len(fields) == 4:
+					adv_i, adv, dep, _flag = fields
+					ret = self.solve_lp_with_failure_catch(adv, dont_update_deployment=True)
+				else:
+					adv_i, adv, opt_adv, dep, _flag = fields
+					ret = self.solve_lp_with_failure_catch_weighted_penalty(adv, opt_adv, dont_update_deployment=True)
+				all_rets[adv_i] = ret
+				if kwargs.get('cache_res', False):
+					cache_rep = adv_i_to_cache_rep.get(adv_i)
+					if cache_rep is not None:
+						self.linear_prog_soln_cache[cache_key][cache_rep, False] = ret
+			return all_rets
+
+		# light_result=True: caller only needs the small fields (lats_by_ug,
+		# fraction_congested_volume, paths_by_ug). Strip the heavy fields
+		# (raw_solution, available_paths, vols_by_poppi, solved, objective)
+		# from each LP result before storing in all_rets. On large
+		# deployments each raw_solution+available_paths is on the order of
+		# a MB; with thousands of results per failure_resilience call that
+		# is GBs of dead weight per strategy that otherwise accumulates in
+		# driver RSS (glibc heap fragmentation
+		# prevents return-to-OS even after lp_rets goes out of scope). Used
+		# by assess_failure_resilience and similar eval phases that don't
+		# read the heavy fields.
+		light_result = kwargs.get('light_result', False)
+		LIGHT_KEEP_FIELDS = {'lats_by_ug', 'fraction_congested_volume', 'paths_by_ug'}
+
+		def _maybe_strip(answer):
+			if not light_result or not isinstance(answer, dict):
+				return answer
+			for k in list(answer.keys()):
+				if k not in LIGHT_KEEP_FIELDS:
+					answer.pop(k, None)
+			return answer
+
 		if len(advs) > 0:
 			max_n_in_flight = 350
 			n_advs = len(advs)
@@ -261,12 +332,14 @@ class Optimal_Adv_Wrapper:
 				for worker_i, ret in from_workers.items():
 					for tr in ret:
 						adv_i, answer = tr
+						answer = _maybe_strip(answer)
 						all_rets[adv_i] = answer
 						if kwargs.get('cache_res', False):
 							cache_rep = adv_i_to_cache_rep[adv_i]
 							self.linear_prog_soln_cache[cache_key][cache_rep, False] = answer
 
 		return all_rets
+
 
 	def update_cache(self, new_cache):
 		self.calc_cache.update_cache(new_cache)
@@ -275,52 +348,29 @@ class Optimal_Adv_Wrapper:
 			for child,parent in inds:
 				self.parent_tracker[ug,child,parent] = True
 
-	def add_ug_perf(self, ug, popp, latency):
-		### Add performance to UG
-		if DEBUG_CLIENT_INFO_ADDING:
-			print("Main Thread, adding {}->{}:{}ms".format(ug,popp,round(latency)))
-		for pseudo_ug in self.og_ugs_to_new_ugs[ug]:
-			self.ug_perfs[pseudo_ug][popp] = latency
 
-	def del_ug_perf(self, ug, popp):
-		if DEBUG_CLIENT_INFO_ADDING or ug in UGS_OF_INTEREST:
-			print("Main Thread, Deleting {}->{}".format(ug,popp))
-		for pseudo_ug in self.og_ugs_to_new_ugs[ug]:
-			del self.ug_perfs[pseudo_ug][popp]
-
-			if len(self.ug_perfs[pseudo_ug]) <= 1:
-				self.del_ug(pseudo_ug)
-
-	def del_ug(self, ug):
-		if DEBUG_CLIENT_INFO_ADDING or ug in UGS_OF_INTEREST:
-			print("Main Thread, Deleting {}".format(ug))
-		try:
-			self.ug_perfs[ug]
-			del self.ug_perfs[ug]
-		except KeyError:
-			for pseudo_ug in self.og_ugs_to_new_ugs[ug]:
-				del self.ug_perfs[pseudo_ug]
-
-	def del_client(self, client):
-		if DEBUG_CLIENT_INFO_ADDING:
-			print("Main Thread, Deleting client {}".format(client))
-		relevant_ugs = []
-		for ug,clients in self.ug_to_ip.items():
-			if client in clients:
-				relevant_ugs.append(ug)
-		for this_ug in list(set(relevant_ugs)):
-			self.ug_to_ip[this_ug] = get_difference(self.ug_to_ip[this_ug], [client])
-			if DEBUG_CLIENT_INFO_ADDING:
-				print("New set of clients for {}: {}".format(this_ug, self.ug_to_ip[this_ug]))
-			if len(self.ug_to_ip[this_ug]) == 0:
-				self.del_ug(this_ug)
-
-	def reset_link_capacities(self):
-		anycast_catchments = self.rw_measure_wrapper.get_catchments(self.popps)
-		if anycast_catchments is not None: ## We possibly don't know them
-			anycast_catchments = self.convert_rti_to_pseudo_ugs({0:anycast_catchments})[0]
-			from deployment_setup import get_link_capacities_actual_deployment
-			self.link_capacities_by_popp = get_link_capacities_actual_deployment(self.output_deployment(), anycast_catchments)
+	def _opp_solution_fingerprint(self):
+		"""Content key for the SCULPTOR_OPP_ONCE memo: every input that
+		compute_one_per_peering_solution's ground-truth ingress + LP solve
+		reads. Anything not captured here MUST NOT vary between two calls
+		that share a fingerprint."""
+		import hashlib
+		payload = (
+			self.generic_objective.obj,
+			tuple(sorted(self.generic_objective.lp_kwargs.items())),
+			float(self.gamma), float(self.lambduh), bool(self.with_capacity),
+			self.n_prefixes,
+			tuple(self.popps),
+			tuple((popp, float(self.link_capacities_by_popp[popp]))
+				  for popp in self.popps),
+			tuple((ug, float(self.whole_deployment_ug_to_vol[ug]))
+				  for ug in self.whole_deployment_ugs),
+			tuple((ug, tuple(sorted(self.whole_deployment_ug_perfs[ug].items())))
+				  for ug in self.whole_deployment_ugs),
+			tuple((ug, tuple(sorted(self.whole_deployment_ground_truth_ingress_priorities[ug].items())))
+				  for ug in self.whole_deployment_ugs),
+		)
+		return hashlib.sha1(pickle.dumps(payload)).hexdigest()
 
 	def compute_one_per_peering_solution(self, **kwargs):
 		try:
@@ -333,21 +383,46 @@ class Optimal_Adv_Wrapper:
 			### Temporarily stop using pseudo-ugs
 			if self.og_deployment['ugs'] != self.ugs:
 				save_dep = self.output_deployment()
-				self.update_deployment(self.og_deployment, 
+				self.update_deployment(self.og_deployment,
 					compute_best_lats=False, clear_caches=False)
 				revert=True
 		except AttributeError:
 			pass
 
-		one_per_ingress_adv = np.identity(self.n_popps)
-		ret_overall = self.generic_objective.get_latency_benefit_adv(one_per_ingress_adv)
-		objective_lat = ret_overall['objective']
-		objective_res = self.generic_objective.get_ground_truth_resilience_benefit(one_per_ingress_adv)
-		overall_objective = self.actual_nonconvex_objective(one_per_ingress_adv, 
-			latency_benefit_precalc=objective_lat, resilience_benefit_precalc=objective_res)
+		# SCULPTOR_OPP_ONCE=1: the one-per-peering solution is a pure
+		# function of deployment + objective, yet is otherwise re-solved
+		# identically on the driver for every wrapper construction /
+		# update_deployment (a very large LP on large deployments).
+		# Memoize per-process on a content fingerprint.
+		# Workers never reach this point (no worker_manager -> early return
+		# above), so the driver's copy is the only one that exists; there
+		# is nothing to distribute.
+		memo_hit = None
+		memo_key = None
+		if self.simulated and os.environ.get('SCULPTOR_OPP_ONCE', '0') == '1':
+			ts_fp = time.time()
+			memo_key = self._opp_solution_fingerprint()
+			memo_hit = _OPP_SOLN_MEMO.get(memo_key)
+			print("[opp-once] {} fp={} t_fp={:.2f}s".format(
+				'HIT' if memo_hit is not None else 'MISS', memo_key[:10],
+				time.time() - ts_fp), flush=True)
 
-		# print("{} {}".format(objective_lat, objective_res))
-		# exit(0)
+		if memo_hit is not None:
+			ret_overall, objective_lat, objective_res, overall_objective = \
+				copy.deepcopy(memo_hit)
+		else:
+			one_per_ingress_adv = np.identity(self.n_popps)
+			ret_overall = self.generic_objective.get_latency_benefit_adv(one_per_ingress_adv)
+			objective_lat = ret_overall['objective']
+			objective_res = self.generic_objective.get_ground_truth_resilience_benefit(one_per_ingress_adv)
+			overall_objective = self.actual_nonconvex_objective(one_per_ingress_adv,
+				latency_benefit_precalc=objective_lat, resilience_benefit_precalc=objective_res)
+			if memo_key is not None:
+				while len(_OPP_SOLN_MEMO) >= 4:
+					_OPP_SOLN_MEMO.pop(next(iter(_OPP_SOLN_MEMO)))
+				_OPP_SOLN_MEMO[memo_key] = copy.deepcopy(
+					(ret_overall, objective_lat, objective_res, overall_objective))
+
 
 		if not ret_overall['solved'] and kwargs.get('exit_on_impossible', True):
 			raise ValueError("Cant solve problem in the best case, increase caps.")
@@ -389,8 +464,6 @@ class Optimal_Adv_Wrapper:
 		
 		### Need to update advertisement object when we add popps
 		new_popps = sorted(list(set(popp for ug in self.ug_perfs for popp in self.ug_perfs[ug])))
-		# print("Updated popp list will have {} popps, old has {}".format(len(new_popps), len(self.popps)))
-		# print("Removing {}, adding : {}".format(get_difference(self.popps,new_popps), get_difference(new_popps,self.popps)))
 		new_popp_to_ind = {popp:i for i,popp in enumerate(new_popps)}
 		removed_popps = get_difference(self.popps, new_popps)
 		removed_popps_inds = list([self.popp_to_ind[popp] for popp in removed_popps])
@@ -405,12 +478,10 @@ class Optimal_Adv_Wrapper:
 			for prefix_i in range(self.optimization_advertisement.shape[1]):
 				pre_on[prefix_i] = list(get_intersection([self.popps[poppi] for poppi in np.where(self.optimization_advertisement[:,prefix_i])[0]], new_popps))
 			for remove_poppi in sorted(removed_popps_inds, reverse=True): ## have to go back to front so indices stay consistent
-				# print("Removing: {} ({}) ".format(remove_poppi, self.popps[remove_poppi]))
 				self.optimization_advertisement = np.concatenate([self.optimization_advertisement[0:remove_poppi,:], self.optimization_advertisement[remove_poppi+1:,:]], axis=0)
 				self.last_advertisement = np.concatenate([self.last_advertisement[0:remove_poppi,:], self.last_advertisement[remove_poppi+1:,:]], axis=0)
 
 			for added_poppi in sorted(added_popps_inds): ## have to go front to back so indices stay consistent
-				# print("Adding: {} ({})".format(added_poppi, new_popps[added_poppi]))
 				self.optimization_advertisement = np.concatenate([self.optimization_advertisement[0:added_poppi,:], .45*np.ones(1,self.n_prefixes), self.optimization_advertisement[added_poppi:,:]], axis=0)
 				self.last_advertisement = np.concatenate([self.last_advertisement[0:added_poppi,:], .45*np.ones(1,self.n_prefixes), self.last_advertisement[added_poppi:,:]], axis=0)
 			post_on = {}
@@ -485,7 +556,6 @@ class Optimal_Adv_Wrapper:
 			self.link_capacities_by_popp[popp] = self.link_capacities_by_popp[old_popps[np.random.choice(choices)]]
 		self.link_capacities_by_popp = {popp: self.link_capacities_by_popp[popp] for popp in self.popps}
 		## set new link capacities using updated catchment information
-		self.reset_link_capacities()
 
 		self.link_capacities = {self.popp_to_ind[popp]: self.link_capacities_by_popp[popp] for popp in self.popps}
 
@@ -501,8 +571,6 @@ class Optimal_Adv_Wrapper:
 			self.og_deployment['popps'] = self.popps
 			self.og_deployment['provider_popps'] = self.provider_popps
 			self.og_deployment['n_providers'] = self.n_providers
-			### DO I need to update the rest of this? It would be annoying, as I'd have to convert between pseudo and normal UGs
-			# yup
 
 			still_existing_og_ugs = sorted(list(set([(ug[0],int(ug[1])) for ug in self.ugs])))
 			new_ug_perfs = {}
@@ -542,7 +610,7 @@ class Optimal_Adv_Wrapper:
 
 
 		try:
-			del self.rb_backups
+			del self.rb_backups; del self._rb_rows; del self._rb_row_of
 		except AttributeError:
 			pass
 
@@ -551,7 +619,6 @@ class Optimal_Adv_Wrapper:
 			'regular': {},
 			'failure_catch': {},
 			'penalty': {},
-			'lagrange': {},
 		}
 
 		### Main thread
@@ -562,7 +629,7 @@ class Optimal_Adv_Wrapper:
 		self.compute_one_per_peering_solution()
 		
 		try:					
-			del self.rb_backups
+			del self.rb_backups; del self._rb_rows; del self._rb_row_of
 		except AttributeError:
 			pass
 		self.last_lb_calls_results = {}
@@ -589,34 +656,6 @@ class Optimal_Adv_Wrapper:
 
 		self.update_parent_tracker_workers()
 
-	def enforce_loaded_rwmw(self):
-		if not self.simulated:
-			### You need to load realworld measure wrapper before calling this function
-			self.rw_measure_wrapper
-
-	def output_specific_deployment(self, solution_type, **kwargs):
-		
-		solution_type_to_need_load = { ### solution type -> information that needs loading
-			'sculptor': 'sculptor',
-			'painter': 'painter',
-			'anycast': 'sculptor',
-			'one_per_pop': 'sculptor',
-			'one_per_peering': 'None',
-		}
-
-		if self.solution_type != solution_type_to_need_load[solution_type]:
-			self.solution_type = 'None'
-			self.get_realworld_measure_wrapper()
-			self.solution_type = solution_type_to_need_load[solution_type]
-			self.get_realworld_measure_wrapper()
-
-		ret = self.output_deployment()
-
-		if kwargs.get('reset_on_exit', True):
-			self.solution_type = 'None'
-			self.get_realworld_measure_wrapper()
-
-		return ret
 
 	def output_deployment(self, copykeys='all'):
 		deployment = {
@@ -632,6 +671,7 @@ class Optimal_Adv_Wrapper:
 			'whole_deployment_ug_to_vol': self.whole_deployment_ug_to_vol,
 			'whole_deployment_ug_to_bulk_vol': self.whole_deployment_ug_to_bulk_vol,
 			'popps': self.popps,
+			'site_costs': self.site_costs,
 			'metro_loc': self.metro_loc,
 			'pop_to_loc': self.pop_to_loc,
 			'n_providers': self.n_providers,
@@ -693,17 +733,30 @@ class Optimal_Adv_Wrapper:
 			self.whole_deployment_poppi_to_ui[poppi] = []
 
 	def update_deployment(self, deployment, **kwargs):
+		# Keep a ref to the INCOMING dict -- it is the object the worker
+		# ship paths serialize, so lat_matrix stashed here rides to every
+		# worker as one plasma-shared numpy buffer.
+		self._incoming_dep = deployment
 		self.simulated = deployment.get('simulated', True)
-		if deployment.get('port') is None:
-			print("\n\nWARNING ---- NO PORT SPECIFIED\n\n")
-			time.sleep(5)
-		self.port = deployment.get('port', 31415)
+		# `port` is vestigial: nothing binds it under Ray
+		# (path_distribution_computer sets self.port = 0 outright). Kept as
+		# an attribute only because save/load_optimization_state
+		# round-trips it. TODO: prune the port plumbing.
+		self.port = deployment.get('port', DEFAULT_PORT)
 		if deployment.get('dpsize') == 'small':
-			self.max_n_iter = 100
+			self.max_n_iter = 20
 		elif self.simulated:
 			self.max_n_iter = 150 # maximum number of learning iterations
 		else:
 			self.max_n_iter = 150 # maximum number of learning iterations
+		env_override = os.environ.get('SCULPTOR_MAX_ITER')
+		if env_override is not None:
+			try:
+				self.max_n_iter = int(env_override)
+				print("SCULPTOR_MAX_ITER override active: max_n_iter={}".format(self.max_n_iter))
+			except ValueError:
+				print("WARNING: SCULPTOR_MAX_ITER={!r} is not an int; keeping default {}".format(
+					env_override, self.max_n_iter))
 
 
 		self.dpsize = deployment['dpsize']
@@ -722,6 +775,7 @@ class Optimal_Adv_Wrapper:
 		self.popps = sorted(list(set(deployment['popps'])))
 		self.n_popps = len(self.popps)
 		self.pops = sorted(list(set([u[0] for u in self.popps])))
+		self.site_costs = deployment['site_costs']
 		self.n_pops = len(self.pops)
 		self.popp_to_ind = {k:i for i,k in enumerate(self.popps)}
 		self.pop_to_ind = {k:i for i,k in enumerate(self.pops)}
@@ -824,7 +878,7 @@ class Optimal_Adv_Wrapper:
 		self.link_capacities = {self.popp_to_ind[popp]: self.link_capacities_by_popp[popp] for popp in self.popps}
 
 		try:
-			del self.rb_backups
+			del self.rb_backups; del self._rb_rows; del self._rb_row_of
 		except AttributeError:
 			pass
 
@@ -856,7 +910,6 @@ class Optimal_Adv_Wrapper:
 			'regular': {},
 			'failure_catch': {},
 			'penalty': {},
-			'lagrange': {},
 		}
 
 		try:
@@ -871,12 +924,6 @@ class Optimal_Adv_Wrapper:
 			with open(os.path.join(LOG_DIR, 'main_thread_log-{}.txt'.format(self.dpsize)),'w') as f:
 				pass
 			self.parent_tracker = {}
-			if not self.simulated:
-				try:
-					del self.rw_measure_wrapper
-				except AttributeError:
-					pass
-			self.get_realworld_measure_wrapper()
 					
 		quick_update = kwargs.get('quick_update', False)
 		try:
@@ -885,19 +932,34 @@ class Optimal_Adv_Wrapper:
 			if kwargs.get('compute_best_lats', True):
 				self.compute_one_per_peering_solution()
 			n_workers = self.get_n_workers()
-			subdeployments = split_deployment_by_ug(self.deployment, n_chunks=n_workers)
+			ts=time.time()
+			# Every worker gets the same init kwa + full deployment (grads
+			# are what's distributed across workers, not deployment data).
+			msg = pickle.dumps(('update_kwa', self.get_init_kwa()))
+			msgs = [msg for _ in range(n_workers)]
+			print("Pickling kwa took {}s".format(time.time()-ts))
+			ts=time.time()
+			self.worker_manager.send_receive_messages_workers(msgs)
+			print("Sending/receiving kwa took {}s".format(time.time()-ts))
+			ts=time.time()
 			for worker in range(n_workers):
-				if len(subdeployments[worker]['ugs']) == 0: continue
-				## It would be annoying to make the code work for cases in which a processor focuses on one user
-				assert len(subdeployments[worker]['ugs']) >= 1
-				# send worker startup information
-				self.worker_manager.worker_to_deployments[worker] = subdeployments[worker]
-				
-				msg = pickle.dumps(('update_kwa', self.get_init_kwa()))
-				self.send_receive_worker(worker, msg)
-
-				msg = pickle.dumps(('update_deployment', (subdeployments[worker], kwargs)))
-				self.send_receive_worker(worker, msg)
+				self.worker_manager.worker_to_deployments[worker] = self.deployment
+			msg = pickle.dumps(('update_deployment', (self.deployment, kwargs)))
+			msgs = [msg for _ in range(n_workers)]
+			print("Pickling deployment took {}s".format(time.time()-ts))
+			ts=time.time()
+			self.worker_manager.send_receive_messages_workers(msgs)
+			print("Send/rcv deployment took {}s".format(time.time()-ts))
+			# Keep the pool's RESPAWN state current. The manager re-spawns
+			# actors from its own `deployment`/`kwa_settings` on a crash
+			# rebuild ([ray-recover]) or a pool grow; if those were left at
+			# the pool's BIRTH values, a worker death on a later deployment
+			# of a multi-deployment run would rebuild every worker on the
+			# first deployment's data and the next flush would die with an
+			# IndexError (popp index from the old deployment into the new
+			# adv).
+			self.worker_manager.sync_respawn_state(self.deployment,
+												   self.get_init_kwa())
 			
 		except AttributeError:
 			pass
@@ -921,23 +983,47 @@ class Optimal_Adv_Wrapper:
 			This function turns ug -> popp -> lat into 3D array of popp, ug, prefixes for ease of use
 		"""
 		# try:
-		# 	self.worker_i
 		# except AttributeError:
 		# 	# Only needed for worker bees
-		# 	return
-		self.measured_latency_benefits = {}
-		self.best_latency_benefits = {ui: -1 * NO_ROUTE_LATENCY for ui in range(self.n_ug)}
+		## benefit per user is -1 * latency * volume fraction (volume
+		## fraction so later sums ARE the correct average benefit).
+		## Dense (n_popp x n_ug) float64 ndarray, indexed [popp_i, ugi]. A
+		## dict keyed by (popp_i, ugi) tuples would cost more than an order
+		## of magnitude more memory per worker (python per-entry overhead)
+		## plus a slow python fill loop at init.
 		total_vol = np.sum(self.whole_deployment_ug_vols)
-		for ug in self.ugs:
-			ugi = self.ug_to_ind[ug]
-			for popp in self.popps:
-				popp_i = self.popp_to_ind[popp]
-				## benefit per user is -1 * latency * volume fraction
-				## we multiply by volume fraction so that later we can just calculate the sum and
-				## have that be the correct average benefit
-				weight = self.ug_vols[ugi] / total_vol
-				self.measured_latency_benefits[popp_i,ugi] = -1 * self.ug_perfs[ug].get(popp, NO_ROUTE_LATENCY) * weight
-				self.best_latency_benefits[ugi] = np.maximum(self.best_latency_benefits[ugi], self.measured_latency_benefits[popp_i,ugi])
+		# The dense (n_popp x n_ug) latency matrix is built ONCE (driver)
+		# and shipped inside the deployment
+		# dict — Ray zero-copies numpy buffers from plasma, so every
+		# worker on a node references ONE physical copy instead of each
+		# rebuilding it from the ug_perfs dicts (worker init cost + RAM).
+		lat = None
+		_dep = getattr(self, '_incoming_dep', None)
+		if isinstance(_dep, dict):
+			_lm = _dep.get('lat_matrix')
+			if (_lm is not None and _lm.shape ==
+					(self.n_popps, self.n_ug)):
+				lat = _lm
+		if lat is None:
+			lat = np.full((self.n_popps, self.n_ug),
+						  float(NO_ROUTE_LATENCY))
+			for ug in self.ugs:
+				ugi = self.ug_to_ind[ug]
+				perfs = self.ug_perfs[ug]
+				for popp, l in perfs.items():
+					try:
+						lat[self.popp_to_ind[popp], ugi] = l
+					except KeyError:
+						pass
+			if isinstance(_dep, dict):
+				# stash for the worker ship (driver builds first)
+				_dep['lat_matrix'] = lat
+		self.lat_matrix = lat
+		weights = self.ug_vols / total_vol
+		self.measured_latency_benefits = -1.0 * lat * weights[None, :]
+		mlb_best = self.measured_latency_benefits.max(axis=0)
+		self.best_latency_benefits = {
+			ui: mlb_best[ui] for ui in range(self.n_ug)}
 					
 		# same for each prefix (ease of calculation later)
 
@@ -954,7 +1040,7 @@ class Optimal_Adv_Wrapper:
 
 	def get_ground_truth_latency_benefit(self, a, **kwargs):
 		### Measures actual latency benefit as if we were to advertise 'a'
-		return self.generic_objective.get_ground_truth_latency_benefit(a, **kwargs)
+		return self.generic_objective.get_ground_truth_objective_value(a, **kwargs)
 
 	def get_ground_truth_latency_benefit_mp(self, advs, dep, **kwargs):
 		### Measures actual latency benefit as if we were to advertise 'a' in batches
@@ -972,7 +1058,6 @@ class Optimal_Adv_Wrapper:
 
 	def get_ground_truth_user_latencies(self, a, mode='lp', **kwargs):
 		#### Measures actual user latencies as if we were to advertise 'a'
-		self.enforce_loaded_rwmw()
 		if mode == 'best':
 			user_latencies, ug_ingress_decisions = self.calculate_user_choice(a, mode=mode,**kwargs)
 			if self.with_capacity:
@@ -992,7 +1077,6 @@ class Optimal_Adv_Wrapper:
 					self.metrics['link_utilizations'].append(link_volumes / self.link_capacities_arr)
 
 				if (self.verbose or kwargs.get('overloadverb')) and len(np.where(cap_violations)[0]) > 0:
-					# print("LV: {}, LC: {}".format(link_volumes, self.link_capacities_arr))
 					for poppi in np.where(cap_violations)[0]:
 						poppi_failed = kwargs.get('failing', 'none')
 						if poppi_failed != 'none':
@@ -1012,7 +1096,6 @@ class Optimal_Adv_Wrapper:
 						for ugi in ingress_to_users[cap_violation]:
 							user_latencies[ugi] = NO_ROUTE_LATENCY
 			# if self.verbose and len(np.where(cap_violations)[0]) > 0:
-			# 	print([round(el,2) for el in user_latencies])
 		elif mode == 'lp':
 			ret = self.solve_lp_with_failure_catch(threshold_a(a), **kwargs)
 			if not ret['solved']:
@@ -1033,8 +1116,6 @@ class Optimal_Adv_Wrapper:
 		
 		return user_latencies
 
-	def get_top_ugs(self, n=20):
-		return sorted(self.ugs, key = lambda el : -1 * self.ug_to_vol[el])[0:n]
 
 	def benefit_from_user_latencies(self, user_latencies, ugs):
 		# sum of the benefits, simple model for benefits is 1 / latency
@@ -1046,8 +1127,6 @@ class Optimal_Adv_Wrapper:
 		these_benefits = user_benefits[these_inds]
 		return np.sum(these_benefits * these_vols) / np.sum(these_vols)
 
-	def compute_actual_ground_truth_resilience(self):
-		return self.dpsize in ['small', 'actual-10']
 
 	def get_ground_truth_resilience_benefit(self, advertisement, **kwargs):
 		#### NOTE -- this calculation does not factor in capacity, since that would take a long time
@@ -1060,7 +1139,6 @@ class Optimal_Adv_Wrapper:
 	def calculate_user_choice(self, a, mode = 'lp', **kwargs):
 		"""Calculates UG -> popp assuming they act according to decision mode 'mode'."""
 		## returns user latencies (np array) and ug_ingress_decisions maps ugi to [(poppi, vol)]
-		self.enforce_loaded_rwmw()
 		ugs = kwargs.get('ugs', self.ugs)
 		if mode == 'best':
 			# every user visits their best popp
@@ -1096,12 +1174,6 @@ class Optimal_Adv_Wrapper:
 				user_latencies = user_latencies[ug_inds]
 
 		if kwargs.get('get_ug_catchments', False):
-			try:
-				if np.random.random() > .9:
-					## occasionally recompute these
-					del self.rb_backups
-			except AttributeError:
-				pass
 			self.update_ug_ingress_decisions(ug_ingress_decisions)
 		if kwargs.get('verb'):
 			for ui,poppipcts in ug_ingress_decisions.items():
@@ -1144,6 +1216,7 @@ class Optimal_Adv_Wrapper:
 			self.rb_backups
 		except AttributeError:
 			### Resilience benefit backup pre-calcs
+			_t_rb = time.time()
 			self.rb_backups = {}
 			for ug in tqdm.tqdm(self.ug_perfs,desc="Calculating RB backups"):
 				for popp1 in self.ug_perfs[ug]:
@@ -1170,120 +1243,68 @@ class Optimal_Adv_Wrapper:
 						popp2i = self.popp_to_ind[popp2]
 						### proportional to latency difference, UG volume, ability of the backup link to handle the volume
 						self.rb_backups[self.ug_to_ind[ug],popp1i,popp2i] = backup * self.ug_to_vol[ug] * self.link_capacities[popp2i]
+			# One-time on this actor; charged to startup rather than to
+			# whichever gradient batch happened to trigger it.
+			if hasattr(self, '_mark_init'):
+				self._mark_init('rb_backups_build', time.time() - _t_rb)
+			print('[wt-init-part] rb_backups_build={:.2f}s ugs={} t={:.2f}'.format(
+				time.time() - _t_rb, len(self.ug_perfs), time.time()), flush=True)
 
-		self.rb_popp_support = np.zeros((self.n_popps, self.n_popps))
-		for popp1i in poppi_to_ugi:
-			for ugi in poppi_to_ugi[popp1i]:
-				for popp2i in range(self.n_popps):
-					self.rb_popp_support[popp1i,popp2i] += self.rb_backups.get((ugi,popp1i,popp2i), 0)
+		if os.environ.get('SCULPTOR_COMPACT_RB', '0') == '1':
+			# Compact RB memo: the rb_backups dict is very large (GBs on
+			# mid-size deployments) and its ONLY reader is this fold. Memo
+			# per-(ug,p1) contribution rows once (float64: float32 would
+			# introduce ~1e-7 relative error from the large backup*vol*cap
+			# magnitudes; the rows are still several times smaller than the
+			# dict); the fold becomes a vectorized gather-sum instead of
+			# ~n_popp^2-per-(ug,p1) python dict-gets. NOTE: numpy reorders
+			# the float adds, so rb_popp_support equals the dict fold to
+			# ~1e-12 relative, NOT bitwise -- default-off.
+			try:
+				self._rb_rows
+			except AttributeError:
+				_row_of, _rows = {}, []
+				for (_ugi, _p1, _p2), _v in self.rb_backups.items():
+					try:
+						_ri = _row_of[_ugi, _p1]
+					except KeyError:
+						_ri = _row_of[_ugi, _p1] = len(_rows)
+						_rows.append(np.zeros(self.n_popps, dtype=np.float64))
+					_rows[_ri][_p2] = _v
+				self._rb_rows = (np.vstack(_rows) if _rows else
+								 np.zeros((0, self.n_popps), dtype=np.float64))
+				self._rb_row_of = _row_of
+				# dict memo now redundant; keep the attribute (build-once
+				# try/except gates on it) but drop the large payload
+				self.rb_backups = {}
+			self.rb_popp_support = np.zeros((self.n_popps, self.n_popps))
+			_gather, _dest = [], []
+			_row_of = self._rb_row_of
+			for popp1i in poppi_to_ugi:
+				for ugi in poppi_to_ugi[popp1i]:
+					_ri = _row_of.get((ugi, popp1i))
+					if _ri is not None:
+						_gather.append(_ri)
+						_dest.append(popp1i)
+			if _gather:
+				np.add.at(self.rb_popp_support,
+						  np.asarray(_dest, dtype=np.int64),
+						  self._rb_rows[np.asarray(_gather, dtype=np.int64)])
+		else:
+			self.rb_popp_support = np.zeros((self.n_popps, self.n_popps))
+			for popp1i in poppi_to_ugi:
+				for ugi in poppi_to_ugi[popp1i]:
+					for popp2i in range(self.n_popps):
+						self.rb_popp_support[popp1i,popp2i] += self.rb_backups.get((ugi,popp1i,popp2i), 0)
 
 		self.rb_popp_support += .01
 		self.popp_backup_sample_probs = (self.rb_popp_support.T / np.sum(self.rb_popp_support, axis=1)).T
 
-	def check_update_calls_to_update_deployment(self, calls_to_update_deployment):
-		if len(calls_to_update_deployment) > 0:
-			for call in calls_to_update_deployment:
-				args = call[1:]
-				getattr(self, call[0])(*args)
-			self.check_update_deployment_upon_modify()
-			self.restart_workers()
-		self.check_update_deployment_upon_modify()
-
-	def get_realworld_measure_wrapper(self, **kwargs):
-		if self.simulated: return
-
-		## Useful to bootstrap from past runs, but could lead to false understandings of convergence time
-		if self.dpsize == 'actual_first_prototype':
-			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712340117-actual_first_prototype-sculptor']])
-		elif self.dpsize == 'actual_second_prototype':
-			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712535530-actual_second_prototype-sculptor']])
-		elif self.dpsize == 'actual_third_prototype':
-			info_prds = list([os.path.join(d, self.solution_type) for d in ['1712535530-actual_second_prototype-sculptor','1713752460-actual_second_prototype-sculptor']])
-			
-		base_save_run_dirs = list([os.path.join(RUN_DIR, prd) for prd in info_prds])
-
-		try:
-			srd = os.path.join(self.save_run_dir, self.solution_type)
-			prds = [os.path.join(self.save_run_dir, self.solution_type)]
-		except AttributeError:
-			srd = None
-			prds = [os.path.join(RUN_DIR, '')]
-		prds = base_save_run_dirs + prds
-		try:
-			dep = self.og_deployment
-		except AttributeError:
-			dep = self.output_deployment()
-		from realworld_measure_wrapper import RealWorld_Measure_Wrapper
-		self.rw_measure_wrapper = RealWorld_Measure_Wrapper(srd, dep, past_rundirs=prds)
-		try:
-			self.worker_i
-			return
-		except AttributeError:
-			pass
-
-		### The real world measure wrapper uses real UG information, while this object uses pseudo-UG information
-		### So we need to do the conversion correctly
-		self.og_ugs_to_new_ugs = {}
-		for ug in self.ugs:
-			og_ug = (ug[0], int(ug[1]))
-			try:
-				self.og_ugs_to_new_ugs[og_ug].append(ug)
-			except KeyError:
-				self.og_ugs_to_new_ugs[og_ug] = [ug]
-		routed_through_ingress, actives, calls_to_update_deployment = self.rw_measure_wrapper.reload_info(**kwargs)
-		## Convert to using pseudo-UGs
-		converted_ret_routed_through_ingress = {}
-		for prefix_i,this_routed_through_ingress in routed_through_ingress.items():
-			converted_ret_routed_through_ingress[prefix_i] = {}
-			for ug,popp in this_routed_through_ingress.items():
-				# This might be empty if we're loading state from future iterations where we've already deleted a UG
-				# So we do "get"
-				for pseudo_ug in self.og_ugs_to_new_ugs.get(ug, []): 
-					converted_ret_routed_through_ingress[prefix_i][pseudo_ug] = popp
-		self.check_update_calls_to_update_deployment(calls_to_update_deployment)
-		for prefix_i in actives:
-			actives[prefix_i] = get_intersection(actives[prefix_i], self.popps)
-
-		self.enforce_measured_prefs(converted_ret_routed_through_ingress, actives)
-
-		self.reset_link_capacities()
-
-	def check_load_rw_measure_wrapper(self):
-		try:
-			self.rw_measure_wrapper
-		except AttributeError:
-			### Communication with the real-world deployment
-			self.get_realworld_measure_wrapper()
-
-	def check_need_measure_actual_deployment(self, a):
-		if self.simulated: return
-		self.enforce_loaded_rwmw()
-
-		a = threshold_a(a)
-	
-		cols_to_possibly_measure = []
-		for prefix_i in range(a.shape[1]):
-			if np.sum(a[:,prefix_i]) == 0:
-				continue
-			elif np.sum(a[:,prefix_i]) == 1:
-				continue
-			this_actives = list([self.popps[poppi] for poppi in np.where(a[:,prefix_i])[0]])
-			cols_to_possibly_measure.append((prefix_i, this_actives))
-
-		cols_to_measure = []
-		if len(cols_to_possibly_measure) > 0:
-			### output is routed_through_ingress (prefix_i -> ug -> poppi)
-			ret_cols_to_measure = self.rw_measure_wrapper.check_need_measure(cols_to_possibly_measure)
-			for prefix_i, popps in ret_cols_to_measure:
-				cols_to_measure.append(np.expand_dims(a[:,prefix_i],axis=1))
-
-		return cols_to_measure
 
 	def calculate_ground_truth_ingress(self, a, **kwargs):
 		### Returns routed_through_ingress: prefix -> ug -> popp_i
 		## and actives prefix -> [active popp indices]
 
-		self.enforce_loaded_rwmw()
 		routed_through_ingress = {} # prefix -> UG -> ingress index
 		actives = {} # prefix -> popps where we adv
 		ugs = kwargs.get('ugs', self.whole_deployment_ugs)
@@ -1339,7 +1360,6 @@ class Optimal_Adv_Wrapper:
 
 						## Matrix method
 						# active_popp_ug_indicator = self.popp_by_ug_indicator[:,ui].multiply(np.expand_dims(a[:,prefix_i],axis=1)).toarray()
-						# best_available_option = np.argmax(active_popp_ug_indicator)
 						# if active_popp_ug_indicator[best_available_option] == 0: continue # no route
 
 						this_routed_through_ingress[ug] = self.popps[best_available_option]
@@ -1348,62 +1368,14 @@ class Optimal_Adv_Wrapper:
 					self.calc_cache.all_caches['gti'][cache_rep] = (this_routed_through_ingress,this_actives)
 				routed_through_ingress[prefix_i] = this_routed_through_ingress
 		else:
-			#### ACTUALLY MEASURE THINGS IN THE REAL INTERNET
-			### also would make sense for, at least at first, to have some sort of caching of results so that I
-			### can recover from errors, restart from iterations and given state, etc..
-			## like given algorithm, deployment, current advertisement, iteration, continue optimizing
-			
-			cols_to_measure = []
-			for prefix_i in range(a.shape[1]):
-				this_actives = list([self.popps[poppi] for poppi in np.where(a[:,prefix_i])[0]])
-				actives[prefix_i] = this_actives
-				this_routed_through_ingress = {}
-				if np.sum(a[:,prefix_i]) == 0:
-					routed_through_ingress[prefix_i] = this_routed_through_ingress
-					continue
-				elif np.sum(a[:,prefix_i]) == 1:
-					## Trivial, one route for users who have that option
-					popp_active = self.popps[np.where(a[:,prefix_i])[0][0]]
-					for ug in ugs:
-						try:
-							self.whole_deployment_ug_perfs[ug][popp_active]
-							this_routed_through_ingress[ug] = popp_active
-						except KeyError:
-							pass
-					routed_through_ingress[prefix_i] = this_routed_through_ingress
-					continue
-				cols_to_measure.append((prefix_i, this_actives))
-
-			if len(cols_to_measure) > 0:
-				### output is routed_through_ingress (prefix_i -> ug -> poppi)
-				ret_routed_through_ingress, calls_to_update_deployment = self.rw_measure_wrapper.measure_advs(cols_to_measure, **kwargs)
-				ret_routed_through_ingress = self.convert_rti_to_pseudo_ugs(ret_routed_through_ingress)
-				if not kwargs.get('dont_update_deployment', False):
-					self.check_update_calls_to_update_deployment(calls_to_update_deployment)
-
-				for prefix_i, this_routed_through_ingress in ret_routed_through_ingress.items():
-					## Actives may have changed, recompute
-					actives[prefix_i] = get_intersection(actives[prefix_i], self.popps)
-					routed_through_ingress[prefix_i] = this_routed_through_ingress
-
+			raise NotImplementedError('measuring advertisements on the Internet is not part of this release')
 		return routed_through_ingress, actives
 
-	def convert_rti_to_pseudo_ugs(self, ret_routed_through_ingress):
-		## Convert to using pseudo-UGs
-		converted_ret_routed_through_ingress = {}
-		for prefix_i,this_routed_through_ingress in ret_routed_through_ingress.items():
-			converted_ret_routed_through_ingress[prefix_i] = {}
-			for ug,popp in this_routed_through_ingress.items():
-				# This might be empty if we're loading state from future iterations where we've already deleted a UG
-				# So we do "get"
-				for pseudo_ug in self.og_ugs_to_new_ugs.get(ug, []): 
-					converted_ret_routed_through_ingress[prefix_i][pseudo_ug] = popp
-
-		return converted_ret_routed_through_ingress
 
 	def enforce_measured_prefs(self, routed_through_ingress, actives):
 		### Saves information about which ingresses beat other ingresses for each user
 		### Sends this information to worker bees
+		ts = time.time()
 		for ui, ug in enumerate(self.ugs):
 			for prefix_i in routed_through_ingress:
 				routed_ingress = routed_through_ingress[prefix_i].get(ug)
@@ -1416,14 +1388,10 @@ class Optimal_Adv_Wrapper:
 					other_available = get_intersection(self.ug_perfs[ug], actives[prefix_i])
 					other_available = get_difference(other_available, [routed_ingress])
 
-					# print(routed_ingress)
-					# print(other_available)
 					routed_ingress_obj = self.measured_prefs[ug].get(routed_ingress)
 
-					# routed_ingress_obj.print()
 					for beaten_ingress in other_available:
 						beaten_ingress_obj = self.measured_prefs[ug].get(beaten_ingress)
-						# beaten_ingress_obj.print()	
 						try:
 							beaten_ingress_obj.add_parent(routed_ingress_obj)
 						except AttributeError:
@@ -1435,30 +1403,74 @@ class Optimal_Adv_Wrapper:
 							self.calc_cache.all_caches['parents_on'][ug][beaten_ingress,routed_ingress] = None
 						except KeyError:
 							self.calc_cache.all_caches['parents_on'][ug] = {(beaten_ingress,routed_ingress): None}
+		print("enforcement logic took {}s".format(time.time() - ts))
+		ts = time.time()
 		self.update_parent_tracker_workers()
+		print("updating parent tracker took {}s".format(time.time() - ts))
 	
-	def update_parent_tracker_workers(self):	
+	def _encode_parents_on_csr(self):
+		"""Compact CSR-by-parent encoding of the positives-only parents_on
+		cache (SCULPTOR_COMPACT_PT). parent_tracker grows ~n_ug*n_popp^2
+		with measurements; as string-tuple dict keys it costs hundreds of
+		MB per worker on large deployments. Encoded: (parents int32[],
+		offsets int64[], rows int32[N,2] of (ui, childi), nonempty flag) —
+		~12B/entry, grouped by parent so the pattern-miss path only touches
+		ACTIVE parents' rows instead of scanning every entry."""
+		parents_on = self.calc_cache.all_caches['parents_on']
+		trip = []
+		for ug, inner in parents_on.items():
+			ui = self.whole_deployment_ug_to_ind[ug]
+			for (beaten, routed) in inner:
+				trip.append((self.popp_to_ind[routed], ui,
+							 self.popp_to_ind[beaten]))
+		nonempty = len(parents_on) > 0
+		if not trip:
+			return (np.zeros(0, dtype=np.int32),
+					np.zeros(1, dtype=np.int64),
+					np.zeros((0, 2), dtype=np.int32), nonempty)
+		t = np.asarray(sorted(trip), dtype=np.int64)
+		parents, starts = np.unique(t[:, 0], return_index=True)
+		offsets = np.concatenate([starts, [t.shape[0]]]).astype(np.int64)
+		return (parents.astype(np.int32), offsets,
+				t[:, 1:].astype(np.int32), nonempty)
+
+	def update_parent_tracker_workers(self):
 		## Update workers about new parent tracker information
-		try:
-			self.worker_manager
-		except AttributeError:
+		ts = time.time()
+		# Safe check that handles both "attribute never set" (e.g. cheap
+		# strategies that don't set_worker_manager at all) and "attribute is
+		# None" (parallel-strategies subprocess that explicitly leaves it None).
+		wm = getattr(self, 'worker_manager', None)
+		if wm is None:
 			return # no workers to update
+
+		## TODO -- could just send deltas
 		msgs = {}
-		for worker in self.worker_manager.worker_sockets:
-			this_deployment_ugs = self.ugs
-			sub_cache = {}
-			for this_deployment_ug in this_deployment_ugs:
-				try:
-					sub_cache[this_deployment_ug] = self.calc_cache.all_caches['parents_on'][this_deployment_ug] 
-				except KeyError:
-					pass
-			msgs[worker] = pickle.dumps(('update_parent_tracker', sub_cache))
-		self.worker_manager.send_messages_workers(msgs)
+		if os.environ.get('SCULPTOR_COMPACT_PT', '1') != '0':
+			# Ship the compact arrays DIRECTLY in the message. Note: do not
+			# pass a ray.put ObjectRef pickled inside the msg bytes -- an
+			# out-of-band ref the worker-side ray.get cannot always
+			# resolve, which deadlocks the fanout. The arrays are ~25x
+			# smaller than the dict form, so per-worker transfer+residency
+			# is fine; true plasma dedup would need a first-class .remote()
+			# arg channel.
+			payload = self._encode_parents_on_csr()
+			msg = pickle.dumps(('update_parent_tracker_csr', payload))
+		else:
+			msg = pickle.dumps(('update_parent_tracker', self.calc_cache.all_caches['parents_on']))
+		for worker in wm.worker_sockets:
+			msgs[worker] = msg
+		print("pickling messages took {}s".format(time.time()-ts))
+		ts = time.time()
+		wm.send_messages_workers(msgs)
+		print("sending messages took {}s".format(time.time() - ts))
 
 	def measure_ingresses(self, a, **kwargs):
 		"""Between rounds, measure ingresses from users to deployment given advertisement a."""
 		### i.e., this is an actual advertisement measurement, we should aim to limit these :)
-		self.enforce_loaded_rwmw()
+		print("Entering measure ingresses")
+		log_mem('mi_enter')
+		ts = time.time()
 
 		try:
 			self.measured
@@ -1472,21 +1484,30 @@ class Optimal_Adv_Wrapper:
 
 		## Reset benefit calculations cache since we now have more info
 		self.clear_new_measurement_caches()
+		log_mem('mi_post_clear_caches')
 
 		self.path_measures += 1
+		cnucts = time.time()
 		self.calculate_user_choice(a, get_ug_catchments=True, **kwargs)
-
+		print("cnuc took {}s".format(time.time()-cnucts))
+		log_mem('mi_post_calc_user_choice')
 		a = threshold_a(a)
+		rtits = time.time()
 		routed_through_ingress, actives = self.calculate_ground_truth_ingress(a, verb=True, **kwargs)
+		print("rti took {}s".format(time.time() - rtits))
+		log_mem('mi_post_gt_ingress')
 
+		empts = time.time()
 		self.enforce_measured_prefs(routed_through_ingress, actives)
+		print("empts took {}s".format(time.time() - empts))
+		log_mem('mi_post_enforce_prefs')
 		self.measured[tuple(a.flatten())] = None
+		print("Leaving measure ingresses : {}s".format(time.time() - ts))
 			
 	def actual_nonconvex_objective(self, a, **kwargs):
 		# Don't approximate the L0 norm with anything
 		# Use actual latencies as if we were to really measure all the paths
 
-		self.enforce_loaded_rwmw()		
 
 		c_peering = 1
 		has_peering = (np.sum(a,axis=1) > 0).astype(np.int32)
@@ -1515,7 +1536,6 @@ class Optimal_Adv_Wrapper:
 		## Approximate L0 norm with whatever approximation we're using
 		## Use actual latencies as if we were to really measure all the paths		
 		## (Here we actually execute the advertisement)
-		self.enforce_loaded_rwmw()
 		norm_penalty = self.advertisement_cost(a)
 		latency_benefit = kwargs.get('latency_benefit_precalc', self.get_ground_truth_latency_benefit(a, **kwargs))
 		if self.gamma > 0 and kwargs.get('use_resilience', True):
@@ -1540,11 +1560,9 @@ class Optimal_Adv_Wrapper:
 		if kwargs.get('save_run_dir', None) is None:
 			## initialize save dir
 			t_start = int(time.time())
-			self.save_run_dir = os.path.join(RUN_DIR, '{}-{}-sculptor'.format(t_start, self.dpsize))
+			self.save_run_dir = os.path.join(RUN_DIR, '{}-{}-sparse'.format(t_start, self.dpsize))
 			if not os.path.exists(self.save_run_dir):
 				call("mkdir {}".format(self.save_run_dir), shell=True)
-			if not self.simulated:
-				self.get_realworld_measure_wrapper()
 		else:
 			if RUN_DIR not in kwargs.get('save_run_dir'):
 				self.save_run_dir = os.path.join(RUN_DIR, kwargs.get('save_run_dir'))

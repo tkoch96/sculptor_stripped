@@ -1,8 +1,16 @@
+"""PAINTER + unicast baseline strategies.
+
+Implements `Painter_Adv_Solver`, the PAINTER baseline (greedy + geo-based
+heuristic) SCULPTOR is compared against. Also provides the trivial
+unicast baseline (every popp gets its own prefix) used as a sanity floor.
+
+Invoked from `Sparse_Advertisement_Wrapper.solve_painter` in
+sparse_advertisements_v3.py. Runs in a separate subprocess concurrently
+with sparse training (see `_PARALLEL_STRATEGY_NAMES`).
+"""
 import geopy.distance, numpy as np, copy, time
-from helpers import *
-from optimal_adv_wrapper import Optimal_Adv_Wrapper
-from deployment_setup import *
-from worker_comms import Worker_Manager
+from helpers.helpers import *
+from core.optimal_adv_wrapper import Optimal_Adv_Wrapper
 
 def vol_to_val(vol):
 	return vol
@@ -51,8 +59,6 @@ def calc_improvements(improvements_by_pop_peer, **kwargs):
 
 
 class Painter_Adv_Solver(Optimal_Adv_Wrapper):
-	### Solves for optimal advertisement using ideas from here
-	## https://dl.acm.org/doi/pdf/10.1145/3603269.3604868
 	def __init__(self, *args, **kwargs):
 		super().__init__(*args,**kwargs)
 		# distance between pops
@@ -73,7 +79,7 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 				except KeyError:
 					self.popp_to_ug[popp] = [ug]
 
-	def painter_advs_to_sculptor_advs(self, advs, **kwargs):
+	def painter_advs_to_sparse_advs(self, advs, **kwargs):
 		painter_budget = self.n_prefixes - 1
 		painter_adv = np.zeros((self.n_popp, painter_budget + 1))
 		painter_adv[:,0] = 1
@@ -90,6 +96,27 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 		self.rolling_delta = (1 - delta_alpha) * self.rolling_delta + delta_alpha * np.abs(self.obj - self.last_objective)
 		print("PAINTER ITER {}, RD {}".format(self.iter, self.rolling_delta))
 		self.stop = self.stopping_condition([self.iter, self.rolling_delta])
+		# Measurement cap: painter measures the live deployment EVERY
+		# iteration, so for measurement-budget parity with sparse (PROBE_N
+		# grounded probes) the loop must exit once it has spent N
+		# measurements. The cap defaults to the SAME budget SCULPTOR is
+		# held to -- without it a budgeted comparison caps sparse and lets
+		# painter measure freely, and the per-measurement comparison would
+		# be meaningless. SCULPTOR_PAINTER_MEASURE_CAP overrides the
+		# default; every probe mode is budgeted, so a cap is always in
+		# force.
+		_cap = os.environ.get('SCULPTOR_PAINTER_MEASURE_CAP', '')
+		if not _cap:
+			_b = resolve_probe_budget(getattr(self, 'n_prefixes', None))
+			_cap = str(_b) if _b else ''
+			if _cap and self.iter == 0:
+				print("PAINTER measurement budget = {} (from the probe "
+					  "budget; set SCULPTOR_PAINTER_MEASURE_CAP to "
+					  "override)".format(_cap))
+		if _cap and self.iter + 1 >= int(_cap):
+			print("PAINTER measurement cap hit ({} iters = {} measurements)"
+				  " -- stopping for budget parity".format(self.iter + 1, _cap))
+			self.stop = True
 
 	def _get_new_improvements(self, being_adved, **kwargs):
 		improvements, ug_decisions = calc_improvements_by_pop_peer(self.ug_perfs, self.ug_anycast_perfs,
@@ -99,9 +126,7 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 
 	def one_per_pop(self, **kwargs):
 		### Doesn't use actual hybridcast performance
-		self.solution_type = 'sculptor'
-		if not self.simulated:
-			self.get_realworld_measure_wrapper()
+		self.solution_type = 'sparse'
 		all_advs = []
 		advs = {}
 		self.budget = self.n_prefixes - 1
@@ -136,24 +161,25 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 			for pfx, popps in advs_by_pfxi.items():
 				ret_advs_obj[prefix_i + 1][pfx] = copy.copy(popps)
 
-		self.optimization_advertisement = self.painter_advs_to_sculptor_advs(ret_advs_obj)
+		self.optimization_advertisement = self.painter_advs_to_sparse_advs(ret_advs_obj)
 		self.optimization_advertisement_representation = {}
 		for poppi,prefi in zip(*np.where(threshold_a(self.optimization_advertisement))):
 			self.optimization_advertisement_representation[self.popps[poppi], prefi] = None
 				
 		self.advs = ret_advs_obj
 
-	def painter_learning(self, **kwargs):
-		### Wraps painter_single with learning preferences
+	def painter_v5(self, **kwargs):
+		### Wraps painter_v4 with learning preferences
 		print("Initial greedy advertisement comuptation")
 		self.solution_type = 'painter'
-		if not self.simulated:
-			self.get_realworld_measure_wrapper()
-		advs = self.painter_single(**kwargs)
+		advs = self.painter_v4(**kwargs)
 		self.advs = advs
-		self.optimization_advertisement = self.painter_advs_to_sculptor_advs(advs)
+		self.optimization_advertisement = self.painter_advs_to_sparse_advs(advs)
+		# 	print(self.optimization_advertisement.shape)
+		# 	print(old_painter_solution.shape)
+		# else:
 
-		self.last_advertisement = self.painter_advs_to_sculptor_advs(advs)
+		self.last_advertisement = self.painter_advs_to_sparse_advs(advs)
 
 		save_verb = copy.copy(self.verbose)
 		self.verbose = False
@@ -170,14 +196,21 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 		ts = time.time()
 		print("Starting painter computation")
 		while not self.stop:
+			# Cross-iteration LP-solution memos are dead weight: the adv
+			# changes every painter iteration, and linear_prog_soln_cache
+			# is never cleared anywhere else, so it would grow without
+			# bound. Clearing per-iter keeps within-iteration reuse, which
+			# is all the cache usefully serves here.
+			for _k in getattr(self, 'linear_prog_soln_cache', {}):
+				self.linear_prog_soln_cache[_k] = {}
 			## conduct measurement with this advertisement strategy
 			if not self.simulated:
 				self.calculate_ground_truth_ingress(self.optimization_advertisement, measurement_file_prefix='painter_{}'.format(self.iter))
 			self.measure_ingresses(self.optimization_advertisement, measurement_file_prefix='painter_{}'.format(self.iter))
 			## recalc painter decision with new information
-			advs = self.painter_single(**kwargs)
+			advs = self.painter_v4(**kwargs)
 			self.last_advertisement = copy.deepcopy(self.optimization_advertisement)
-			self.optimization_advertisement = self.painter_advs_to_sculptor_advs(advs)
+			self.optimization_advertisement = self.painter_advs_to_sparse_advs(advs)
 			self.optimization_advertisement_representation = {}
 			for poppi,prefi in zip(*np.where(threshold_a(self.optimization_advertisement))):
 				self.optimization_advertisement_representation[self.popps[poppi], prefi] = None
@@ -193,7 +226,8 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 
 		self.verbose = save_verb
 
-	def painter_single(self, **kwargs):
+	def painter_v4(self, **kwargs):
+
 		self.budget = self.n_prefixes - 1
 		ret_advs_obj = {} # returned object
 		advs_by_pfxi = {} # stores pfx->popp mappings during calculation
@@ -314,8 +348,6 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 					# uges that had some perf at begining of last prefix, but had different perf by the end
 					# Are the ones whose improvement for each popp would have changed
 					# So we do improvement at start of last prefix + account for deltas over the last prefix
-					# ug_to_loop_i = self.ug_i[self.ug_perf_start_pref != self.ug_perf_end_pref]
-					# self.ug_perf_start_pref = copy.copy(self.ug_perf_end_pref)
 
 					ug_to_loop_i = set()
 					for popp in advs_by_pfx[new_pfxi-1]:
@@ -388,10 +420,9 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 		completely_done = False
 
 
-		#### Painter single solutions have the property that solutions at a higher budget contain 
+		#### Painter v4 solutions have the property that solutions at a higher budget contain 
 		### solutions at a lower budget, plus additional advertisements
 		for prefix_i in range(self.budget):
-			# print("MI : {}, PFX : {}".format(cd, prefix_i))
 			last_added_popp = None
 			# Reset worst case improvements since we're working on a new prefix
 			self.worst_case_improvements = np.zeros(len(all_popp))
@@ -458,31 +489,5 @@ class Painter_Adv_Solver(Optimal_Adv_Wrapper):
 				ret_advs_obj[prefix_i + 1][pfx + 1] = copy.copy(popps)
 
 		return ret_advs_obj
-
-def main():
-	try:
-		import sys
-		np.random.seed(31415)
-		dpsize = sys.argv[1]
-		deployment = get_random_deployment(dpsize)
-
-		lambduh = .0001
-		gamma = 2.0
-		n_prefixes = deployment_to_prefixes(deployment)
-		sas = Painter_Adv_Solver(deployment, n_prefixes=n_prefixes)
-		wm = Worker_Manager(sas.get_init_kwa(), deployment)
-		wm.start_workers()
-		sas.set_worker_manager(wm)
-		sas.painter_learning(cd=3000)
-
-	except:
-		import traceback
-		traceback.print_exc()
-	finally:
-		wm.stop_workers()
-
-
-if __name__ == "__main__":
-	main()
 
 
